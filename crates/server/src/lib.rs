@@ -185,30 +185,40 @@ fn host_port(base_url: &str) -> anyhow::Result<(String, u16)> {
 }
 
 /// 声の置き場にあるファイルを、（声の名前, ファイル）にする。
-/// `lyre.voice.gguf` も `lyre.wav` も、名前は `lyre`。
+/// `alice.voice.gguf` も `alice.wav` も、名前は `alice`。両方あるときは `.voice.gguf` を優先する。
 fn voices(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found: Vec<_> = entries
+    let mut found: std::collections::BTreeMap<String, (bool, PathBuf)> =
+        std::collections::BTreeMap::new();
+    for path in entries
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.is_file())
-        .filter_map(|p| {
-            let file = p.file_name()?.to_str()?.to_owned();
-            let lower = file.to_lowercase();
-            let name = if lower.ends_with(".voice.gguf") {
-                &file[..file.len() - ".voice.gguf".len()]
-            } else if lower.ends_with(".wav") {
-                &file[..file.len() - ".wav".len()]
-            } else {
-                return None;
-            };
-            (!name.is_empty()).then(|| (name.to_owned(), p))
-        })
-        .collect();
-    found.sort();
-    found
+    {
+        let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = file.to_lowercase();
+        let (name, is_gguf) = if lower.ends_with(".voice.gguf") {
+            (&file[..file.len() - ".voice.gguf".len()], true)
+        } else if lower.ends_with(".wav") {
+            (&file[..file.len() - ".wav".len()], false)
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        match found.get(name) {
+            Some((existing_gguf, _)) if *existing_gguf && !is_gguf => {}
+            _ => {
+                found.insert(name.to_owned(), (is_gguf, path));
+            }
+        }
+    }
+    found.into_iter().map(|(n, (_, p))| (n, p)).collect()
 }
 
 /// 起動した speech.cpp。捨てる（または mozu-tray が終わる）と止まる。
@@ -323,12 +333,27 @@ mod tests {
     fn voices_are_named_after_files() {
         let dir = std::env::temp_dir().join(format!("mozu-voices-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["lyre.voice.gguf", "musa.WAV", "memo.txt", ".wav"] {
+        for name in [
+            "alice.voice.gguf",
+            "alice.wav",
+            "bob.WAV",
+            "memo.txt",
+            ".wav",
+        ] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        let names: Vec<_> = voices(&dir).into_iter().map(|(n, _)| n).collect();
+        let found = voices(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names, ["lyre", "musa"]);
+        let names: Vec<_> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["alice", "bob"]);
+        assert!(
+            found[0]
+                .1
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".voice.gguf")
+        );
     }
 
     /// 本物の speech.cpp ではなく ping で、起動して捨てると止まることを確かめる。
@@ -424,7 +449,7 @@ mod tests {
             args,
             [
                 "serve",
-                "irodori-tts-mf",
+                "irodori-tts-v5-mf",
                 "qwen3-asr-1.7b",
                 "silero-vad",
                 "--host",

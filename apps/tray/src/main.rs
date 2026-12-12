@@ -90,6 +90,7 @@ fn run() -> anyhow::Result<()> {
             voice: config.speech.voice.clone(),
             speed: config.speech.speed,
             seed: None,
+            instructions: Some(config.speech.instructions.clone()),
         },
     );
 

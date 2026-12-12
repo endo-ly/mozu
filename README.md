@@ -36,7 +36,7 @@ pwsh "$env:LOCALAPPDATA\Programs\mozu\scripts\setup-speech.ps1" -EnableManaged
 
 `%APPDATA%\mozu\speech` に speech.cpp を入れ、使うモデルを対話で選びます。モデルは音声認識・音声合成・発話検出からそれぞれ選び、使わないものは「0: 使わない」にできます。画面には容量・言語・取得済みかどうかが出るので、用途に合わせて選んでください。`-EnableManaged` を付けると mozu-tray が speech.cpp の起動と停止を受け持ち、付けない場合は自分で動かしておく形になります。
 
-セットアップは既定で v0.10.1 の speech.cpp を入れます。別のバージョンを使うときは `-Version`、入れ直すときは `-Force` を付けます。モデルを選ぶと設定が更新され、元の設定は `config.toml.bak` に残ります。
+セットアップは既定で v0.17.0 の speech.cpp を入れます。別のバージョンを使うときは `-Version`、入れ直すときは `-Force` を付けます。モデルを選ぶと設定が更新され、元の設定は `config.toml.bak` に残ります。
 
 セットアップが終わると mozu-tray が自動で起動・再起動し、設定が反映されます。`-EnableManaged` を付けた場合は speech.cpp も起動します。モデルの利用条件は mozu のライセンスとは別なので、[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) を確認してください。
 

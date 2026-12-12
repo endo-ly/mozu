@@ -51,9 +51,9 @@ cargo test -- --ignored    # speechcpp サービス・マイク・スピーカ�
 
 - **英単語はすべてカタカナにしてから合成する**（Irodori-TTS は英語の読みが崩れる）。辞書は利用者の `readings.toml`（配布用の例は `readings.example.toml`）。読めない語は英語のまま残し、ログと `mozu say --show` で「辞書にない語」として出す
 - Markdown の記号・URL・コードの塊は読まない。行の区切りは残す（speech.cpp が改行を文の切れ目として扱う）
-- **文の区切り・間・種は speech.cpp に任せる。** 下ごしらえした文章を丸ごと 1 回で送ると、speech.cpp が文ごとに同じ種で合成し、間を空けてつなぐ。mozu で足すのは、speech.cpp にできないこと（Markdown の除去・カタカナ化・再生と停止）だけ
+- **文の区切り・間・種は speech.cpp に任せる。** 下ごしらえした文章を丸ごと 1 回で送ると、speech.cpp がモデルの仕様に合わせて分割・継続合成してつなぐ。mozu で足すのは、speech.cpp にできないこと（Markdown の除去・タグ誤爆防止・カタカナ化・再生と停止）だけ
 - 音声は `response_format: "pcm"` で、合成した文から順に受け取って鳴らす。止めるときは接続を切る（speech.cpp は残りの合成をやめる）
-- `speed` は必ず送る（既定 1.4。speech.cpp の既定 1 は遅い）
+- `speed` の既定は 1.0（Irodori-TTS v5 は `speed > 1.0` で出力枠を短く切ると語尾が切れやすい。話速の調整は `instructions` を使う）
 
 ## mozu-tray
 

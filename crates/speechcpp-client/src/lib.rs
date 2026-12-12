@@ -39,17 +39,20 @@ pub struct TranscribeOptions {
 
 /// `POST /v1/audio/speech` の要求。
 ///
-/// 文章は丸ごと送ってよい。speech.cpp が文ごとに分けて合成し（長すぎる文は読点で切る）、
-/// どの文も同じ種で読み、文と文の間を空けてつなぐ。
+/// 文章は丸ごと送ってよい。speech.cpp がモデルの仕様に合わせて分割・継続合成し、
+/// できた分から順に返してくる。
 #[derive(Debug, Clone, Serialize)]
 pub struct SpeechRequest {
     pub input: String,
     pub voice: String,
-    /// 必ず送る（speech.cpp の既定 1 は遅い）。
+    /// 話す速さ（Irodori-TTS v5 は 1.0 が基本）。
     pub speed: f32,
     /// `None` ならサーバーが選ぶ（選んだ値は `SpeechStream::seed`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// 話し方の指示（Irodori-TTS v5 などのスタイル指定）。空なら送らない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// 合成した分から順に届く音声（16bit・リトルエンディアン・モノラルの PCM）。
@@ -96,6 +99,8 @@ impl SpeechStream {
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
     pub id: String,
+    /// サーバーが報告する speech.cpp のバージョン（例: `0.17.0`）。
+    pub version: String,
     /// `synthesis`（合成）/ `recognition`（認識）/ `detection`（発話の検出）
     pub task: String,
     /// 合成モデルの声。`none`（参照音声なし）も含む。
@@ -269,6 +274,8 @@ impl Client {
         struct Entry {
             id: String,
             #[serde(default)]
+            version: String,
+            #[serde(default)]
             speech: Option<Detail>,
         }
         #[derive(Deserialize)]
@@ -287,6 +294,7 @@ impl Client {
                 let (task, voices) = e.speech.map(|d| (d.task, d.voices)).unwrap_or_default();
                 ModelInfo {
                     id: e.id,
+                    version: e.version,
                     task,
                     voices,
                 }
@@ -483,8 +491,9 @@ mod tests {
             let request = SpeechRequest {
                 input: "確認".into(),
                 voice: "none".into(),
-                speed: 1.4,
+                speed: 1.0,
                 seed: None,
+                instructions: None,
             };
             assert!(
                 !client
@@ -516,18 +525,29 @@ mod tests {
         assert_eq!(String::from_utf8(body).unwrap(), expected);
     }
 
-    /// 稼働中の speechcpp に対して、合成した声をそのまま認識させる。
+    /// 稼働中の speech.cpp サーバーに対して、合成した声をそのまま認識させる。
     /// `cargo test -p speechcpp-client -- --ignored` で実行する。
     #[test]
-    #[ignore = "speechcpp サービスが必要"]
+    #[ignore = "speech.cpp サーバーが必要"]
     fn roundtrip_against_service() {
-        let client = Client::new("http://127.0.0.1:8012", Duration::from_secs(60));
+        let url = std::env::var("MOZU_TEST_SERVER_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8012".into());
+        let client = Client::new(url, Duration::from_secs(60));
         client.health().unwrap();
+        let models = client.models().unwrap();
+        let voice = models
+            .iter()
+            .filter(|m| m.task == "synthesis")
+            .flat_map(|m| m.voices.iter())
+            .find(|v| v.name != "none")
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "none".into());
         let request = SpeechRequest {
             input: "今日はいい天気ですね。".into(),
-            voice: "musa".into(),
-            speed: 1.4,
+            voice,
+            speed: 1.0,
             seed: None,
+            instructions: None,
         };
         let mut stream = client.speech(&request).unwrap();
         let mut samples = Vec::new();

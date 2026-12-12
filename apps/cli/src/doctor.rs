@@ -158,22 +158,24 @@ fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check>
         });
     }
 
-    checks.push(match &exe {
-        Some(path) => {
-            let version = mozu_server::version(path).unwrap_or_else(|e| format!("({e:#})"));
-            Check::ok("speech.exe", format!("{} — {version}", path.display()))
-        }
-        // サーバーが別の方法で動いていれば、speech.exe はなくても困らない
-        None if server_up => Check::ok(
+    if config.server.managed || !server_up {
+        checks.push(match &exe {
+            Some(path) => {
+                let version = mozu_server::version(path).unwrap_or_else(|e| format!("({e:#})"));
+                Check::ok("speech.exe", format!("{} — {version}", path.display()))
+            }
+            None => Check::warn(
+                "speech.exe",
+                "見つかりません",
+                "`pwsh scripts\\setup-speech.ps1` で入れられます",
+            ),
+        });
+    } else {
+        checks.push(Check::ok(
             "speech.exe",
-            "mozu からは使っていません（別の方法で動いています）",
-        ),
-        None => Check::warn(
-            "speech.exe",
-            "見つかりません",
-            "`pwsh scripts\\setup-speech.ps1` で入れられます",
-        ),
-    });
+            "外部サーバーに接続中（mozu からは起動しません）",
+        ));
+    }
     if config.server.managed && !server_up {
         match mozu_server::Spec::new(&config.server, client.base_url()) {
             Ok(spec) => checks.push(Check::ok("起動のしかた", spec.command_line())),
@@ -200,9 +202,19 @@ fn check_models(config: &Config, client: &Client) -> Vec<Check> {
         }
     };
     let mut checks = Vec::new();
+    if let Some(version) = models
+        .iter()
+        .map(|m| m.version.trim())
+        .find(|v| !v.is_empty())
+    {
+        checks.push(Check::ok(
+            "サーバーのバージョン",
+            format!("speech.cpp {version}"),
+        ));
+    }
     for (task, label, example) in [
         ("recognition", "認識モデル", "qwen3-asr-1.7b"),
-        ("synthesis", "合成モデル", "irodori-tts-mf"),
+        ("synthesis", "合成モデル", "irodori-tts-v5-mf"),
     ] {
         let names: Vec<_> = models
             .iter()

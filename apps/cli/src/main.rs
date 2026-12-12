@@ -65,6 +65,12 @@ enum Command {
         /// 同じ値なら同じ読み方になる
         #[arg(long)]
         seed: Option<u64>,
+        /// 話し方の指示を上書きする（既定は設定ファイルの speech.instructions。空文字で一時的に無効化）
+        #[arg(long)]
+        instructions: Option<String>,
+        /// 設定ファイルの speech.instructions に追加する話し方の指示
+        #[arg(long)]
+        add_instructions: Option<String>,
         /// 再生せず、WAV に保存する
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -181,6 +187,8 @@ fn run(command: Command) -> anyhow::Result<()> {
             voice,
             speed,
             seed,
+            instructions,
+            add_instructions,
             output,
             show,
         } => {
@@ -189,6 +197,11 @@ fn run(command: Command) -> anyhow::Result<()> {
                 voice: voice.unwrap_or_else(|| config.speech.voice.clone()),
                 speed: speed.unwrap_or(config.speech.speed),
                 seed,
+                instructions: resolve_instructions(
+                    &config.speech.instructions,
+                    instructions.as_deref(),
+                    add_instructions.as_deref(),
+                ),
             };
             mozu_config::validate_speed(options.speed)?;
             anyhow::ensure!(
@@ -308,6 +321,29 @@ fn show_prepared(speaker: &Speaker, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 設定の `instructions` に対し、上書き（`override_text`）と追加（`append`）を解決する。
+fn resolve_instructions(
+    default: &str,
+    override_text: Option<&str>,
+    append: Option<&str>,
+) -> Option<String> {
+    let base = override_text.unwrap_or(default).trim();
+    let extra = append.map(str::trim).unwrap_or_default();
+    match (base.is_empty(), extra.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(base.to_owned()),
+        (true, false) => Some(extra.to_owned()),
+        (false, false) => {
+            let sep = if base.ends_with(['。', '！', '？', '.', '!', '?']) {
+                ""
+            } else {
+                "。"
+            };
+            Some(format!("{base}{sep}{extra}"))
+        }
+    }
+}
+
 fn transcribe_options(
     config: &Config,
     language: Option<String>,
@@ -388,4 +424,31 @@ fn listen(config: &Config, silence: Duration, max_secs: u32) -> anyhow::Result<V
         }
     }
     recorder.stop().to_wav()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_instructions_handles_default_override_and_append() {
+        assert_eq!(resolve_instructions("", None, None), None);
+        assert_eq!(
+            resolve_instructions("少し早口で話す", None, None).as_deref(),
+            Some("少し早口で話す")
+        );
+        assert_eq!(
+            resolve_instructions("少し早口で話す", None, Some("明るく")).as_deref(),
+            Some("少し早口で話す。明るく")
+        );
+        assert_eq!(
+            resolve_instructions("少し早口で話す。", None, Some("明るく")).as_deref(),
+            Some("少し早口で話す。明るく")
+        );
+        assert_eq!(
+            resolve_instructions("少し早口で話す", Some("ゆっくり"), None).as_deref(),
+            Some("ゆっくり")
+        );
+        assert_eq!(resolve_instructions("少し早口で話す", Some(""), None), None);
+    }
 }

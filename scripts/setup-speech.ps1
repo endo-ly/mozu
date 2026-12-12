@@ -11,7 +11,7 @@ param(
     [switch]$EnableManaged,
     [switch]$NoRestart,
     [switch]$Force,
-    [string]$Version = 'v0.10.1',
+    [string]$Version = 'v0.17.0',
     [string[]]$Models,
     [string]$Mozu
 )
@@ -30,7 +30,7 @@ function Get-SpeechCatalog([string]$Exe) {
 function Get-ModelChoices($Catalog, [string]$Task) {
     foreach ($model in $Catalog.models) {
         if ($model.task -ne $Task) { continue }
-        if ($Task -eq 'synthesis' -and $model.name -notin @('irodori-tts-mf', 'irodori-tts', 'irodori-tts-large')) { continue }
+        if ($Task -eq 'synthesis' -and $model.name -notlike 'irodori-tts*') { continue }
         foreach ($file in $model.files) {
             $name = if ($file.type -eq $model.type) { $model.name } else { "$($model.name):$($file.type)" }
             [pscustomobject]@{

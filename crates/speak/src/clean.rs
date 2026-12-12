@@ -3,6 +3,7 @@
 /// - コードの塊（```）は丸ごと飛ばす。インラインコードは中身だけ残す
 /// - 見出し・箇条書き・引用の記号、強調（`**` `__` `~~`）を消す
 /// - `[文字](URL)` は文字だけ残し、むき出しの URL は消す
+/// - 残った `[` `]` `<` `>` は外す（Irodori-TTS v5 が演出タグとして解釈して誤爆するのを防ぐ）
 /// - 表の `|` は読点にする
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -28,7 +29,7 @@ pub(crate) fn clean(text: &str) -> String {
             .replace("__", "")
             .replace("~~", "")
             .chars()
-            .filter(|&c| c != '`')
+            .filter(|&c| !matches!(c, '`' | '[' | ']' | '<' | '>'))
             .collect();
         let line = table_cells(&line);
         out.push_str(line.trim());
@@ -172,5 +173,13 @@ mod tests {
         let input = "| 名前 | 内容 |\n|---|---|\n| mozu | 声 |";
         let lines: Vec<_> = clean(input).lines().map(str::to_owned).collect();
         assert_eq!(lines, ["名前、内容", "mozu、声"]);
+    }
+
+    #[test]
+    fn strips_tag_brackets() {
+        assert_eq!(
+            clean("[WIP] <whisper>注意</whisper> [1]").trim(),
+            "WIP whisper注意/whisper 1"
+        );
     }
 }

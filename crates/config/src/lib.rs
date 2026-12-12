@@ -27,8 +27,11 @@ sounds = true
 # 声を足すには、%APPDATA%\mozu\voices\ に参照音声（.wav）か声のファイル（.voice.gguf）を置く（[server] managed のとき）
 voice = "none"
 
-# 話す速さ。値と実際の速さは比例しない（1.0 で遅め、1.4 で普通）
-speed = 1.4
+# 話す速さ。Irodori-TTS v5 は 1.0 が基本（1.0 より上げると文末が切れやすい）。速さを変えるなら下の instructions を使う
+speed = 1.0
+
+# 話し方の指示（例: "落ち着いた自然な話し方"）。Irodori-TTS v5 などで効く。空なら送らない
+instructions = ""
 
 # 出力デバイス名の一部（大文字小文字は区別しない）。空なら Windows の既定。一覧は `mozu devices`
 output_device = ""
@@ -52,7 +55,7 @@ exe = ""
 model_dir = ""
 
 # 起動するモデル（合成・認識・検出を 1 つずつ）。初めて使うときに自動で取得される
-models = ["irodori-tts-mf", "qwen3-asr-1.7b", "silero-vad"]
+models = ["irodori-tts-v5-mf", "qwen3-asr-1.7b", "silero-vad"]
 
 # 動かす先。auto（最初の GPU、なければ CPU）/ gpu / cpu / speech devices に出る名前
 device = "auto"
@@ -98,6 +101,7 @@ pub struct Config {
 pub struct SpeechConfig {
     pub voice: String,
     pub speed: f32,
+    pub instructions: String,
     pub output_device: String,
 }
 
@@ -142,7 +146,8 @@ impl Default for SpeechConfig {
     fn default() -> Self {
         Self {
             voice: "none".into(),
-            speed: 1.4,
+            speed: 1.0,
+            instructions: String::new(),
             output_device: String::new(),
         }
     }
@@ -156,7 +161,7 @@ impl Default for ServerConfig {
             idle_timeout_secs: 1800,
             exe: String::new(),
             model_dir: String::new(),
-            models: ["irodori-tts-mf", "qwen3-asr-1.7b", "silero-vad"]
+            models: ["irodori-tts-v5-mf", "qwen3-asr-1.7b", "silero-vad"]
                 .map(String::from)
                 .to_vec(),
             device: "auto".into(),
@@ -386,8 +391,8 @@ mod tests {
 
     #[test]
     fn missing_keys_use_default() {
-        let parsed: Config = toml::from_str("[speech]\nvoice = \"musa\"").unwrap();
-        assert_eq!(parsed.speech.voice, "musa");
+        let parsed: Config = toml::from_str("[speech]\nvoice = \"sample\"").unwrap();
+        assert_eq!(parsed.speech.voice, "sample");
         assert_eq!(parsed.speech.speed, SpeechConfig::default().speed);
         assert_eq!(parsed.dictation, DictationConfig::default());
     }

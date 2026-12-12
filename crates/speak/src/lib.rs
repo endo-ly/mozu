@@ -3,8 +3,8 @@
 //! 下ごしらえは、Markdown の記号・URL・コードの塊を取り除き（`clean`）、英単語をカタカナにする
 //! （`Readings`。Irodori-TTS は英語の読みが崩れるため）。
 //!
-//! 文章は丸ごと 1 回で送る。speech.cpp が文ごとに合成し（どの文も同じ種）、文と文の間を空けて、
-//! できた文から順に返してくるので、届いた分から鳴らす。長い文章でも、最初の文ができた時点で話し始める。
+//! 文章は丸ごと 1 回で送る。speech.cpp がモデルの仕様に合わせて分割・継続合成し、
+//! できた分から順に返してくるので、届いた分から鳴らす。長い文章でも、最初の文ができた時点で話し始める。
 
 mod clean;
 mod readings;
@@ -43,6 +43,7 @@ pub struct SpeakOptions {
     pub voice: String,
     pub speed: f32,
     pub seed: Option<u64>,
+    pub instructions: Option<String>,
 }
 
 #[derive(Clone)]
@@ -122,11 +123,19 @@ impl Speaker {
                 prepared.unknown.join(", ")
             );
         }
+        let instructions = self
+            .options
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let request = SpeechRequest {
             input: prepared.text,
             voice: self.options.voice.clone(),
             speed: self.options.speed,
             seed: self.options.seed,
+            instructions,
         };
         Ok(request)
     }
