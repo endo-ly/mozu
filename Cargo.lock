@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-audio"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "cpal",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-cli"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "clap",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-config"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "serde",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-server"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "mozu-config",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-speak"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "mozu-audio",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "mozu-tray"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "speechcpp-client"
-version = "2026.12.12"
+version = "2026.12.21"
 dependencies = [
  "reqwest",
  "serde",
