@@ -3,21 +3,25 @@
 #   powershell -NoProfile -File scripts\setup-speech.ps1 -EnableManaged   # 入れたあと、設定の [server] managed を true にする
 #   powershell -NoProfile -File scripts\setup-speech.ps1 -NoModels        # 本体だけ（モデルは初めて使うときに取得される）
 #
-# 入れる場所は %APPDATA%\mozu\speech（bin\ と models\）。ほかの場所に入っている speech.cpp には触らない。
+# 入れる場所は %APPDATA%\mozu\speech（bin\ と models\）。リポジトリに data\ があれば data\speech（場所は mozu が決める）。ほかの場所に入っている speech.cpp には触らない。
 #Requires -Version 7
 param(
-    [string]$Dir = (Join-Path $env:APPDATA 'mozu\speech'),
+    [string]$Dir,
     [switch]$NoModels,
     [switch]$EnableManaged,
     [switch]$NoRestart,
     [switch]$Force,
-    [string]$Version = 'v0.17.0',
+    [string]$Version = 'v0.20.0',
     [string[]]$Models,
     [string]$Mozu
 )
 $ErrorActionPreference = 'Stop'
 
 $repo = 'nyosegawa/speech.cpp'
+$engineStopped = $false
+$completed = $false
+# 途中で失敗・中断したとき、手動停止の印を残さない
+function Restore-Engine { if ($engineStopped) { try { & $Mozu server start *> $null } catch { } } }
 # speech.cpp のカタログを選択肢にする。量子化形式や認識モデルは固定しない。
 function Get-SpeechCatalog([string]$Exe) {
     $json = & $Exe models --json
@@ -78,15 +82,26 @@ function Select-SpeechModels($Catalog, [string[]]$Requested) {
     }
     return $selected
 }
-$bin = Join-Path $Dir 'bin'
-$exe = Join-Path $bin 'speech.exe'
-$Dir = [IO.Path]::GetFullPath($Dir)
-if ($Dir -eq [IO.Path]::GetPathRoot($Dir)) { throw 'ドライブ直下には導入できません' }
 if (-not $Mozu) {
     $adjacent = Join-Path $PSScriptRoot '..\mozu.exe'
     $Mozu = if (Test-Path -LiteralPath $adjacent) { $adjacent } else { Join-Path $PSScriptRoot '..\bin\mozu.exe' }
 }
 if (-not (Test-Path -LiteralPath $Mozu)) { throw "先に mozu を導入してください。設定の保存に mozu.exe が必要です: $Mozu" }
+if (-not $Dir) {
+    # 置き場は mozu に聞く。mozu の出力は UTF-8
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $configPath = & $Mozu config --path
+    }
+    finally { [Console]::OutputEncoding = $encoding }
+    if (-not $configPath) { throw 'mozu の置き場を確認できません' }
+    $Dir = Join-Path (Split-Path $configPath -Parent) 'speech'
+}
+$Dir = [IO.Path]::GetFullPath($Dir)
+if ($Dir -eq [IO.Path]::GetPathRoot($Dir)) { throw 'ドライブ直下には導入できません' }
+$bin = Join-Path $Dir 'bin'
+$exe = Join-Path $bin 'speech.exe'
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw '64bit の Windows だけに対応しています' }
 
@@ -103,6 +118,7 @@ else {
     $sums = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
     if (-not $zip -or -not $sums) { throw "$($release.tag_name) に Windows 用の配布物が見つかりません" }
 
+    $replaced = $false
     $work = Join-Path ([IO.Path]::GetTempPath()) "mozu-speech-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $work | Out-Null
     try {
@@ -128,11 +144,15 @@ else {
         $resolvedDir = [IO.Path]::GetFullPath($Dir)
         $resolvedBin = [IO.Path]::GetFullPath($bin)
         if ($resolvedBin -ne (Join-Path $resolvedDir 'bin')) { throw '導入先の bin を確認できません' }
+        # 動いている speech.exe は置き換えられない（mozu が起動したものでなければ、何もしない）
+        if (Test-Path $bin) { try { & $Mozu server stop *> $null; $engineStopped = $LASTEXITCODE -eq 0 } catch { } }
         if (Test-Path $bin) { Remove-Item -LiteralPath $resolvedBin -Recurse -Force }
         Move-Item $extracted $bin
+        $replaced = $true
         Write-Host "入れました: $exe ($($release.tag_name))" -ForegroundColor Green
     }
     finally {
+        if (-not $replaced) { Restore-Engine }
         if ([IO.Path]::GetFullPath($work).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()), [StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -167,10 +187,17 @@ try {
     $configureArgs += @('--models') + $selection
     & $Mozu @configureArgs
     if ($LASTEXITCODE -ne 0) { throw 'モデルの設定を保存できません' }
+    $completed = $true
     Write-Host 'モデルを設定へ保存しました。元の設定は config.toml.bak にあります。' -ForegroundColor Green
 }
 finally {
     $env:SPEECH_MODEL_DIR = $previousModelDir
+    if (-not $completed) { Restore-Engine }
+}
+
+# 動いている speech.cpp に新しい本体とモデルを反映する（起動を mozu に任せているときだけ成功する）
+if ($engineStopped -or -not $NoRestart) {
+    try { & $Mozu server restart *> $null } catch { }
 }
 
 # 設定を保存できた場合だけ反映する。インストーラー経由では、呼び出し元が最後に起動する。
@@ -182,7 +209,7 @@ if (-not $NoRestart) {
         Write-Host '== 設定を反映するため mozu-tray を再起動します' -ForegroundColor Cyan
         $quit = [System.Threading.EventWaitHandle]::OpenExisting('Local\mozu-tray-quit')
         try { $null = $quit.Set() } finally { $quit.Dispose() }
-        $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+        try { $running | Wait-Process -Timeout 15 -ErrorAction Stop } catch { } # すでに終わっていてもよい
         if (@($running | Where-Object { -not $_.HasExited }).Count) {
             throw '設定は保存しましたが、mozu-tray の終了を待ちきれませんでした。処理の終了後にトレイを起動し直してください'
         }

@@ -91,13 +91,25 @@ function Stop-Resident([string]$name) {
     catch [System.Threading.WaitHandleCannotBeOpenedException] {
         # 合図を受け取れないときは、下で強制終了する
     }
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-    $left = Get-Process $name -ErrorAction SilentlyContinue
+    try { $running | Wait-Process -Timeout 10 -ErrorAction Stop } catch { } # すでに終わっていてもよい
+    $left = Get-Process $name -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }
     if ($left) {
         Write-Warning "$name が終了しなかったので強制終了します"
         $left | Stop-Process -Force
-        $left | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        try { $left | Wait-Process -Timeout 5 -ErrorAction Stop } catch { } # すでに終わっていてもよい
     }
+}
+
+# speech.cpp の管理役（mozu server run）は mozu.exe そのものなので、動いていると置き換えられない。
+# 終わらせると speech.cpp も止まる。動いていたかどうかを返す
+function Stop-SpeechHost([string]$exe) {
+    $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'mozu.exe'" |
+        Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '\bserver\s+run\s*$' })
+    foreach ($item in $hosts) {
+        Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue
+        try { Wait-Process -Id $item.ProcessId -Timeout 10 -ErrorAction Stop } catch { } # すでに終わっていてもよい
+    }
+    return $hosts.Count -gt 0
 }
 
 Push-Location $(if ($FromSource) { $root } else { Get-Location })
@@ -105,6 +117,7 @@ try {
     if ($Uninstall) {
         if (-not (Test-Path -LiteralPath (Join-Path $bin 'mozu.exe'))) { throw 'mozu の導入フォルダを確認できません' }
         Stop-Resident 'mozu-tray'
+        $null = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
         $entry = Get-ItemProperty -LiteralPath $runKey -Name mozu-tray -ErrorAction SilentlyContinue
         if ($entry -and $entry.'mozu-tray' -eq ('"' + (Join-Path $bin 'mozu-tray.exe') + '"')) {
             Remove-ItemProperty -LiteralPath $runKey -Name mozu-tray
@@ -136,6 +149,7 @@ try {
     }
 
     Stop-Resident 'mozu-tray'
+    $speechWasRunning = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
 
     New-Item -ItemType Directory -Force $bin | Out-Null
     if ($prebuilt) {
@@ -159,13 +173,26 @@ try {
         Set-ItemProperty -LiteralPath $runKey -Name mozu-tray -Value ('"' + (Join-Path $bin 'mozu-tray.exe') + '"')
     }
 
-    # speech.cpp が動いておらず、入ってもいなければ、入れるか尋ねる
     $mozu = Join-Path $bin 'mozu.exe'
+    if ($speechWasRunning) {
+        Write-Host '== speech.cpp を起動し直します' -ForegroundColor Cyan
+        if (-not (Test-Command { & $mozu server start })) { Write-Warning 'speech.cpp を起動できません。mozu doctor で確かめてください' }
+    }
+
+    # speech.cpp が動いておらず、入ってもいなければ、入れるか尋ねる
     $managed = $false
     if (-not $SkipSpeech -and -not (Test-Command { & $mozu health } )) {
-        $hasSpeech = (Test-Path (Join-Path $env:APPDATA 'mozu\speech\bin\speech.exe')) -or (Get-Command speech.exe -ErrorAction SilentlyContinue)
+        # 置き場は mozu に聞く。mozu の出力は UTF-8
+        $encoding = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8
+            $configPath = & $mozu config --path
+        }
+        finally { [Console]::OutputEncoding = $encoding }
+        if (-not $configPath) { throw 'mozu の置き場を確認できません' }
+        $hasSpeech = (Test-Path (Join-Path (Split-Path $configPath -Parent) 'speech\bin\speech.exe')) -or (Get-Command speech.exe -ErrorAction SilentlyContinue)
         if ($hasSpeech) {
-            Write-Host 'speech.cpp は入っていますが、応答がありません。動かし方は README の「speech.cpp の動かし方」を見てください' -ForegroundColor Yellow
+            Write-Host 'speech.cpp は入っていますが、応答がありません。動かし方は README の「speech.cpp の起動」を見てください' -ForegroundColor Yellow
         }
         else {
             $answer = if ($InstallSpeech) { 'y' }

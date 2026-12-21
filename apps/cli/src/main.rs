@@ -103,33 +103,71 @@ enum Command {
     Devices,
     /// speech.cpp が動いているか確かめる
     Health,
+    /// speech.cpp を起動する・止める（[server] managed のとき）
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
+    },
     /// 動かすのに必要なものがそろっているか調べ、足りないものの直し方を示す
     Doctor,
 }
 
+#[derive(Clone, Copy, Subcommand)]
+enum ServerAction {
+    /// 起動し、使えるようになるまで待つ
+    Start,
+    /// 止めて VRAM を空ける。start するまで、使っても起動しない
+    Stop,
+    /// 起動し直す（声やモデルを変えたとき）
+    Restart,
+    /// speech.cpp の管理役になる。各アプリが裏で起動する
+    #[command(hide = true)]
+    Run,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let default_filter = if cli.verbose {
+    let is_host = matches!(
+        cli.command,
+        Command::Server {
+            action: ServerAction::Run
+        }
+    );
+    let default_filter = if cli.verbose || is_host {
         "info"
     } else {
         "warn,mozu_speak=info"
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-    tracing_subscriber::fmt()
+    let log = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .without_time()
-        .init();
+        .with_target(false);
+    match is_host.then(host_log) {
+        Some(Ok(file)) => log.with_ansi(false).with_writer(file).init(),
+        _ => log.with_writer(std::io::stderr).without_time().init(),
+    }
 
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if is_host {
+                tracing::error!("{e:#}");
+            }
             eprintln!("エラー: {e:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// 管理役は画面がないので、置き場の `logs\server.log` に書く。
+fn host_log() -> anyhow::Result<std::fs::File> {
+    let logs = mozu_config::data_dir()?.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("server.log"))?)
 }
 
 fn run(command: Command) -> anyhow::Result<()> {
@@ -284,10 +322,58 @@ fn run(command: Command) -> anyhow::Result<()> {
             client.health()?;
             println!("OK ({})", client.base_url());
         }
+        Command::Server { action } => server(&config, &client, action)?,
         Command::Doctor => unreachable!("上で処理済み"),
         Command::Config { .. } => unreachable!("上で処理済み"),
         Command::ConfigureModels { .. } => unreachable!("上で処理済み"),
     }
+    Ok(())
+}
+
+fn server(config: &Config, client: &Client, action: ServerAction) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.server.managed,
+        "speech.cpp の起動を mozu に任せていません（[server] managed = false）"
+    );
+    let session = mozu_server::UsageSession::new(client.base_url(), config.request_timeout())?;
+    match action {
+        ServerAction::Start => start_server(&session, client),
+        ServerAction::Stop => stop_server(&session, client),
+        ServerAction::Restart => {
+            stop_server(&session, client)?;
+            start_server(&session, client)
+        }
+        ServerAction::Run => mozu_server::host::run(
+            &session,
+            || mozu_server::Spec::new(&config.server, client.base_url()),
+            || client.health().is_ok(),
+            Duration::from_secs(config.server.idle_timeout_secs),
+        ),
+    }
+}
+
+fn start_server(session: &mozu_server::UsageSession, client: &Client) -> anyhow::Result<()> {
+    session.set_paused(false)?;
+    let _guard = session.begin()?;
+    session.wait_ready(&AtomicBool::new(false), || client.health().is_ok())?;
+    println!("起動しました ({})", client.base_url());
+    Ok(())
+}
+
+fn stop_server(session: &mozu_server::UsageSession, client: &Client) -> anyhow::Result<()> {
+    const LIMIT: Duration = Duration::from_secs(30);
+    anyhow::ensure!(
+        session.host_running() || client.health().is_err(),
+        "応答している speech.cpp は、mozu が起動したものではありません ({})",
+        client.base_url()
+    );
+    session.set_paused(true)?;
+    let started = Instant::now();
+    while session.host_running() {
+        anyhow::ensure!(started.elapsed() < LIMIT, "speech.cpp が止まりません");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("止めました");
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 /target
 /bin
+/data
+/out
 .env
 /dist
 /AGENTS.local.md
-/scripts/add-voice.ps1
-/docs/voices.md

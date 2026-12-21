@@ -1,18 +1,33 @@
 //! mozu の設定。`mozu-tray` と `mozu` コマンドで共有する。
 //!
-//! - `%APPDATA%\mozu\config.toml` — 使い方の好み（声、速さ、マイク、言語など）
-//! - `%APPDATA%\mozu\readings.toml` — 読み方の辞書（英単語 → カタカナ）
+//! 置き場は [`data_dir`] が決める（配布版は `%APPDATA%\mozu`、リポジトリでは `data\`）。
+//!
+//! - `config.toml` — 使い方の好み（声、速さ、マイク、言語など）
+//! - `readings.toml` — 読み方の辞書（英単語 → カタカナ）
 //!
 //! `config.toml` は、なければ説明付きのひな形を書き出す（辞書の読み込みは `mozu-speak`）。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 
+/// 既定の合成モデル。ひな形の `concat!` でも使うためマクロにする。
+macro_rules! default_synthesis_model {
+    () => {
+        "irodori-tts-v5-pdd4"
+    };
+}
+
+/// 既定の合成モデル（speech.cpp のカタログ名）。
+pub const DEFAULT_SYNTHESIS_MODEL: &str = default_synthesis_model!();
+
 /// 初回に書き出す設定ファイル。値は `Config::default()` と一致させる（テストで確認）。
-const CONFIG_TEMPLATE: &str = r#"# mozu の設定（mozu-tray と mozu コマンドで共有）。変更したら mozu-tray を起動し直す。
+const CONFIG_TEMPLATE: &str = concat!(
+    r#"# mozu の設定（mozu-tray と mozu コマンドで共有）。変更したら mozu-tray を起動し直す。
+# [server] を変えたときは `mozu server restart` も行う。
 # 設定を開くには `mozu config`
 # 診断は `mozu doctor`
 
@@ -24,7 +39,7 @@ sounds = true
 
 [speech]
 # 読み上げの声。一覧は `mozu voices`。"none" は声の指定なし。
-# 声を足すには、%APPDATA%\mozu\voices\ に参照音声（.wav）か声のファイル（.voice.gguf）を置く（[server] managed のとき）
+# 声を足すには、このファイルと同じ場所の voices\ に参照音声（.wav）か声のファイル（.voice.gguf）を置く（[server] managed のとき）
 voice = "none"
 
 # 話す速さ。Irodori-TTS v5 は 1.0 が基本（1.0 より上げると文末が切れやすい）。速さを変えるなら下の instructions を使う
@@ -40,7 +55,7 @@ output_device = ""
 # speech.cpp の接続先
 url = "http://127.0.0.1:8012"
 
-# true にすると、mozu-tray が speech.cpp（speech serve）を自分で起動し、終了するときに止める。
+# true にすると、mozu が speech.cpp（speech serve）を起動・管理する。`mozu server start` / `stop` / `restart` で操作できる。
 # すでに応答があれば起動しない（Windows サービスなどで動かしているなら false のままでよい）。
 # `pwsh scripts\setup-speech.ps1 -EnableManaged` で有効にできる
 managed = false
@@ -48,19 +63,21 @@ managed = false
 # 未使用で自動停止するまでの秒数。1800 = 30 分。0 は自動停止しない（managed のときだけ）
 idle_timeout_secs = 1800
 
-# speech.exe の場所。空なら %APPDATA%\mozu\speech\bin\ → PATH の順に探す
+# speech.exe の場所。空なら、このファイルと同じ場所の speech\bin\ → PATH の順に探す
 exe = ""
 
-# モデルの置き場所（SPEECH_MODEL_DIR）。空なら、mozu が入れた speech.cpp は %APPDATA%\mozu\speech\models、それ以外は speech.cpp の既定
+# モデルの置き場所（SPEECH_MODEL_DIR）。空なら、mozu が入れた speech.cpp は speech\models、それ以外は speech.cpp の既定
 model_dir = ""
 
 # 起動するモデル（合成・認識・検出を 1 つずつ）。初めて使うときに自動で取得される
-models = ["irodori-tts-v5-mf", "qwen3-asr-1.7b", "silero-vad"]
+models = [""#,
+    default_synthesis_model!(),
+    r#"", "qwen3-asr-1.7b", "silero-vad"]
 
 # 動かす先。auto（最初の GPU、なければ CPU）/ gpu / cpu / speech devices に出る名前
 device = "auto"
 
-# 声の置き場。空なら %APPDATA%\mozu\voices
+# 声の置き場。空なら、このファイルと同じ場所の voices\
 voices_dir = ""
 
 [dictation]
@@ -82,9 +99,10 @@ max_record_secs = 300
 # 貼り付けてから元のクリップボードに戻すまでの待ち時間（ミリ秒）
 paste_restore_delay_ms = 300
 
-# 直前の録音を %APPDATA%\mozu\dictation-last.wav に残す（調べもの用）
+# 直前の録音を、このファイルと同じ場所の dictation-last.wav に残す（調べもの用）
 keep_last_wav = false
-"#;
+"#
+);
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -161,7 +179,7 @@ impl Default for ServerConfig {
             idle_timeout_secs: 1800,
             exe: String::new(),
             model_dir: String::new(),
-            models: ["irodori-tts-v5-mf", "qwen3-asr-1.7b", "silero-vad"]
+            models: [DEFAULT_SYNTHESIS_MODEL, "qwen3-asr-1.7b", "silero-vad"]
                 .map(String::from)
                 .to_vec(),
             device: "auto".into(),
@@ -190,12 +208,58 @@ impl Config {
     }
 }
 
-/// `%APPDATA%\mozu`。設定・辞書・ログを置く。
+/// 設定・辞書・声・speech.cpp・ログの置き場。次の順に決める。
+///
+/// 1. 環境変数 `MOZU_HOME`（別の場所を使いたいときの上書き）
+/// 2. exe が入っている `bin\`（開発中は `target\`）の隣の `data\`。フォルダがあるときだけ
+/// 3. `%APPDATA%\mozu`
 pub fn data_dir() -> anyhow::Result<PathBuf> {
-    let appdata = std::env::var_os("APPDATA").context("環境変数 APPDATA がありません")?;
-    let dir = PathBuf::from(appdata).join("mozu");
+    let dir = resolve_data_dir(
+        std::env::var_os("MOZU_HOME"),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("APPDATA"),
+    )?;
     std::fs::create_dir_all(&dir).with_context(|| format!("{} を作れません", dir.display()))?;
     Ok(dir)
+}
+
+fn resolve_data_dir(
+    home: Option<OsString>,
+    exe: Option<&Path>,
+    appdata: Option<OsString>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        let dir = PathBuf::from(home);
+        // 相対パスだと、起動した場所ごとに別の設定を読んでしまう
+        ensure!(
+            dir.is_absolute(),
+            "環境変数 MOZU_HOME は絶対パスにしてください: {}",
+            dir.display()
+        );
+        return Ok(dir);
+    }
+    if let Some(dir) = exe.and_then(adjacent_data_dir).filter(|d| d.is_dir()) {
+        return Ok(dir);
+    }
+    let appdata = appdata.context("環境変数 APPDATA がありません")?;
+    Ok(PathBuf::from(appdata).join("mozu"))
+}
+
+/// `…\bin\mozu.exe` と `…\target\release\mozu.exe`（テストは `target\debug\deps\`）に対する `…\data`。
+/// ほかの配置では、たまたま隣にある無関係な `data\` を拾わないよう `None`。
+fn adjacent_data_dir(exe: &Path) -> Option<PathBuf> {
+    let named = |dir: &&Path, name: &str| {
+        dir.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    let mut parents = exe.ancestors().skip(1).take(3);
+    let first = parents.next()?;
+    let base = if named(&first, "bin") {
+        first
+    } else {
+        parents.find(|dir| named(dir, "target"))?
+    };
+    Some(base.parent()?.join("data"))
 }
 
 pub fn config_path() -> anyhow::Result<PathBuf> {
@@ -382,6 +446,36 @@ pub fn readings_text() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_is_home_then_adjacent_data_then_appdata() {
+        let root = std::env::temp_dir().join(format!("mozu-data-test-{}", std::process::id()));
+        let exe = root.join("bin").join("mozu.exe");
+        let resolve = |home: Option<&str>| {
+            resolve_data_dir(home.map(Into::into), Some(&exe), Some(r"C:\Roaming".into()))
+        };
+        // data\ がなければ作らずに %APPDATA% を使う
+        assert_eq!(resolve(None).unwrap(), PathBuf::from(r"C:\Roaming\mozu"));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        assert_eq!(resolve(None).unwrap(), root.join("data"));
+        assert_eq!(resolve(Some("")).unwrap(), root.join("data"));
+        assert_eq!(
+            resolve(Some(r"D:\mozu")).unwrap(),
+            PathBuf::from(r"D:\mozu")
+        );
+        assert!(resolve(Some("data")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adjacent_data_dir_only_for_known_layouts() {
+        let adjacent = |exe: &str| adjacent_data_dir(Path::new(exe));
+        let data = Some(PathBuf::from(r"C:\mozu\data"));
+        assert_eq!(adjacent(r"C:\mozu\bin\mozu.exe"), data);
+        assert_eq!(adjacent(r"C:\mozu\target\release\mozu.exe"), data);
+        assert_eq!(adjacent(r"C:\mozu\target\debug\deps\mozu-1.exe"), data);
+        assert_eq!(adjacent(r"C:\Programs\mozu\mozu.exe"), None);
+    }
 
     #[test]
     fn template_matches_default() {

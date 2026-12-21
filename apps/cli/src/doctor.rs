@@ -148,12 +148,12 @@ fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check>
             (Some(_), true) => Check::fail(
                 "speech.cpp のサーバー",
                 detail,
-                "mozu-tray が起動します。mozu-tray が動いているか、ログ（%APPDATA%\\mozu\\logs\\speech.log）を確かめてください",
+                "`mozu server start` で起動してください。起動しなければ、設定ファイルと同じ場所の logs\\speech.log と logs\\server.log を確かめてください",
             ),
             (Some(_), false) => Check::fail(
                 "speech.cpp のサーバー",
                 detail,
-                "設定の [server] managed を true にして mozu-tray を起動し直すか、自分で `speech serve` を起動してください",
+                "設定の [server] managed を true にして `mozu server start` を実行するか、自分で `speech serve` を起動してください",
             ),
         });
     }
@@ -214,7 +214,11 @@ fn check_models(config: &Config, client: &Client) -> Vec<Check> {
     }
     for (task, label, example) in [
         ("recognition", "認識モデル", "qwen3-asr-1.7b"),
-        ("synthesis", "合成モデル", "irodori-tts-v5-mf"),
+        (
+            "synthesis",
+            "合成モデル",
+            mozu_config::DEFAULT_SYNTHESIS_MODEL,
+        ),
     ] {
         let names: Vec<_> = models
             .iter()
@@ -245,7 +249,7 @@ fn check_models(config: &Config, client: &Client) -> Vec<Check> {
             Check::fail(
                 "声",
                 format!("設定の声「{voice}」がありません（使える声: {}）", voices.join(", ")),
-                "設定の speech.voice を直すか、声のファイルを %APPDATA%\\mozu\\voices\\ に置いて speech.cpp を起動し直してください",
+                "設定の speech.voice を直すか、声のファイルを設定ファイルと同じ場所の voices\\ に置いて speech.cpp を起動し直してください",
             )
         });
     }

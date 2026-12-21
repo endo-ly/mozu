@@ -1,7 +1,8 @@
-//! speech.cpp（`speech serve`）を `mozu-tray` が起動・管理するための部品。
+//! speech.cpp（`speech serve`）の起動・管理。設定の `[server] managed = true` のときだけ使う。
 //!
-//! 設定の `[server] managed = true` のときだけ使う。サーバーが応答しないときに起動し、
-//! mozu-tray が終わると（異常終了でも）一緒に止まる。すでに応答があれば何もしない。
+//! speech.cpp はどのアプリにも属さない。持つのは画面のない管理役（`host`、`mozu server run`）で、
+//! 各アプリは `UsageSession` で利用中の印を付け、応答がなければ管理役を起動して待つ。
+//! 管理役が終わると（異常終了でも）speech.cpp も止まる。すでに応答があれば何もしない。
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -20,17 +21,19 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
+pub mod host;
 mod usage;
-pub use usage::{IdleTimer, UsageGuard, UsageSession};
+use usage::IdleTimer;
+pub use usage::{UsageGuard, UsageSession};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// mozu が speech.cpp を入れる場所（`scripts\setup-speech.ps1` と同じ）。`%APPDATA%\mozu\speech`
+/// mozu が speech.cpp を入れる場所（`scripts\setup-speech.ps1` と同じ）。置き場の `speech`
 fn install_dir() -> anyhow::Result<PathBuf> {
     Ok(mozu_config::data_dir()?.join("speech"))
 }
 
-/// 声の既定の置き場。`%APPDATA%\mozu\voices`
+/// 声の既定の置き場。置き場の `voices`
 fn default_voices_dir() -> anyhow::Result<PathBuf> {
     Ok(mozu_config::data_dir()?.join("voices"))
 }
@@ -221,7 +224,7 @@ fn voices(dir: &Path) -> Vec<(String, PathBuf)> {
     found.into_iter().map(|(n, (_, p))| (n, p)).collect()
 }
 
-/// 起動した speech.cpp。捨てる（または mozu-tray が終わる）と止まる。
+/// 起動した speech.cpp。捨てる（または管理役が終わる）と止まる。
 pub struct Managed {
     child: Child,
     _job: Job,
@@ -248,12 +251,12 @@ impl Managed {
         let mut child = command
             .spawn()
             .with_context(|| format!("{} を起動できません", spec.exe.display()))?;
-        // mozu-tray が落ちても、speech.cpp だけが残らないようにする
+        // 管理役が落ちても、speech.cpp だけが残らないようにする
         let job = match Job::new().and_then(|job| job.assign(&child).map(|()| job)) {
             Ok(job) => job,
             Err(e) => {
                 let _ = child.kill();
-                return Err(e.context("speech.cpp を mozu-tray に結び付けられません"));
+                return Err(e.context("speech.cpp を管理役に結び付けられません"));
             }
         };
         tracing::info!("speech.cpp を起動しました: {}", spec.command_line());
@@ -449,7 +452,7 @@ mod tests {
             args,
             [
                 "serve",
-                "irodori-tts-v5-mf",
+                mozu_config::DEFAULT_SYNTHESIS_MODEL,
                 "qwen3-asr-1.7b",
                 "silero-vad",
                 "--host",

@@ -1,16 +1,24 @@
-//! トレイと CLI で利用中の印を共有する。音声や文章は保存しない。
+//! 利用中・手動停止中などの印を、全アプリと管理役（`host`）で共有する。音声や文章は保存しない。
 //! 排他的に開いたファイルを保持し、異常終了でも OS が利用中の印を解放する。
 
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::core::HSTRING;
+use windows::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateMutexW, CreateProcessW, PROCESS_INFORMATION,
+    ReleaseMutex, STARTUPINFOW, WaitForSingleObject,
+};
+use windows::core::{HSTRING, PWSTR};
+
+/// ほかのプロセスが排他的に開いている（ERROR_SHARING_VIOLATION）。
+const SHARING_VIOLATION: i32 = 32;
+/// 管理役を起動し直してみる間隔。
+const LAUNCH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct UsageSession {
@@ -23,11 +31,18 @@ pub struct UsageGuard {
     _file: File,
 }
 
+/// 管理役が 1 つだけであることの印。持ち主が終わると（異常終了でも）外れる。
+pub(crate) struct HostLock {
+    _file: File,
+}
+
 impl UsageSession {
     pub fn new(base_url: &str, ready_timeout: Duration) -> anyhow::Result<Self> {
         let root = mozu_config::data_dir()?.join("usage");
         // プロセス間で同じ名前になる固定のハッシュ。認証や秘密情報には使わない。
         let key = format!("{}:{base_url}", root.display())
+            // 起動のしかたで exe のパスの大文字・小文字が変わっても、同じ印を使う
+            .to_lowercase()
             .bytes()
             .fold(0xcbf29ce484222325u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
@@ -63,8 +78,8 @@ impl UsageSession {
     pub fn begin(&self) -> anyhow::Result<UsageGuard> {
         let _lock = self.lock()?;
         ensure!(
-            !self.directory.join("paused").exists(),
-            "speech.cpp は手動停止中です。トレイから起動してください"
+            !self.paused(),
+            "speech.cpp は手動停止中です。トレイか `mozu server start` で起動してください"
         );
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -101,13 +116,20 @@ impl UsageSession {
                     std::fs::remove_file(path)?;
                     completed = true;
                 }
-                Err(e) if e.raw_os_error() == Some(32) => active = true,
+                Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => active = true,
                 Err(e) => return Err(e).context("speech.cpp の利用状態を読めません"),
             }
         }
         Ok(inspect(active, completed))
     }
 
+    /// 手動停止中か。
+    pub fn paused(&self) -> bool {
+        self.directory.join("paused").exists()
+    }
+
+    /// 手動停止の印を付ける・外す。付いている間は、管理役が speech.cpp を止め、誰も起動しない。
+    /// ファイルなので、別のセッション（Windows サービスなど）からの合図も届く。
     pub fn set_paused(&self, paused: bool) -> anyhow::Result<()> {
         let _lock = self.lock()?;
         let path = self.directory.join("paused");
@@ -119,31 +141,138 @@ impl UsageSession {
         Ok(())
     }
 
-    /// 利用中の印を保持したまま待つ。起動するのは mozu-tray だけ。
+    fn host_lock_path(&self) -> PathBuf {
+        self.directory.join("host.lock")
+    }
+
+    /// 管理役が動いているか。
+    pub fn host_running(&self) -> bool {
+        OpenOptions::new()
+            .read(true)
+            .open(self.host_lock_path())
+            .is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+    }
+
+    /// 管理役になる。すでにいれば `None`。
+    pub(crate) fn acquire_host(&self) -> anyhow::Result<Option<HostLock>> {
+        // `host_running` が一瞬開いているだけのこともあるので、少し待ってから決める
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(self.host_lock_path())
+            {
+                Ok(file) => return Ok(Some(HostLock { _file: file })),
+                Err(e) if e.raw_os_error() != Some(SHARING_VIOLATION) => {
+                    return Err(e).context("speech.cpp の管理役を始められません");
+                }
+                Err(_) if Instant::now() >= deadline => return Ok(None),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    /// 管理役が speech.cpp の起動をあきらめた理由。
+    pub fn failure(&self) -> Option<String> {
+        std::fs::read_to_string(self.directory.join("failed")).ok()
+    }
+
+    pub(crate) fn record_failure(&self, reason: &str) -> anyhow::Result<()> {
+        Ok(std::fs::write(self.directory.join("failed"), reason)?)
+    }
+
+    pub(crate) fn clear_failure(&self) {
+        let _ = std::fs::remove_file(self.directory.join("failed"));
+    }
+
+    /// 管理役（`mozu server run`）がいなければ起動する。起動を待たずに戻る。
+    pub fn launch(&self) -> anyhow::Result<()> {
+        if self.paused() || self.host_running() {
+            return Ok(());
+        }
+        self.clear_failure();
+        // どのアプリも mozu.exe と同じ場所に入っている
+        let exe = std::env::current_exe()?.with_file_name("mozu.exe");
+        spawn_detached(&exe, "server run")
+            .with_context(|| format!("{} を起動できません", exe.display()))
+    }
+
+    /// 利用中の印を保持したまま、使えるようになるまで待つ。管理役がいなければ起動する。
     pub fn wait_ready(
         &self,
         stop: &AtomicBool,
         mut healthy: impl FnMut() -> bool,
     ) -> anyhow::Result<bool> {
         let started = Instant::now();
+        let mut next_launch = started;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
             }
             ensure!(
-                !self.directory.join("paused").exists(),
-                "speech.cpp は手動停止中です。トレイから起動してください"
+                !self.paused(),
+                "speech.cpp は手動停止中です。トレイか `mozu server start` で起動してください"
             );
             if healthy() {
                 return Ok(!stop.load(Ordering::Relaxed));
             }
+            if self.host_running() {
+                // 起動中。応答を待つ
+            } else if Instant::now() >= next_launch {
+                // 前回の失敗の記録が残っていても、使うときは改めて試す
+                if next_launch > started
+                    && let Some(reason) = self.failure()
+                {
+                    bail!("speech.cpp を起動できません: {reason}");
+                }
+                next_launch = Instant::now() + LAUNCH_INTERVAL;
+                self.launch()?;
+            }
             ensure!(
                 started.elapsed() < self.ready_timeout,
-                "speech.cpp の起動を待ちきれません。mozu-tray が動いているか確認してください"
+                "speech.cpp の起動を待ちきれません（初回はモデルの取得に時間がかかります）。`mozu doctor` で確かめてください"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// 画面のないプロセスとして起動する。呼び出し元のハンドルは一切受け継がせない
+/// （`std::process` は受け継ぐので、出力をパイプで読んでいる側が、管理役の終了まで待ってしまう）。
+fn spawn_detached(exe: &Path, args: &str) -> windows::core::Result<()> {
+    let command = format!("\"{}\" {args}", exe.display());
+    // 呼び出し元の作業フォルダを受け継ぐと、動いている間そのフォルダを消せなくなる
+    let directory = HSTRING::from(exe.parent().unwrap_or(exe).as_os_str());
+    let spawn = |job| {
+        let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                &HSTRING::from(exe.as_os_str()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW | job,
+                None,
+                &directory,
+                &startup,
+                &mut process,
+            )?;
+            let _ = CloseHandle(process.hThread);
+            let _ = CloseHandle(process.hProcess);
+        }
+        Ok(())
+    };
+    // 呼び出し元のターミナルやアプリと一緒に終わらないよう、ジョブから外す（許されなければそのまま）
+    spawn(CREATE_BREAKAWAY_FROM_JOB).or_else(|_: windows::core::Error| spawn(Default::default()))
 }
 
 struct Lock(HANDLE);
@@ -156,7 +285,7 @@ impl Drop for Lock {
     }
 }
 
-pub struct IdleTimer {
+pub(crate) struct IdleTimer {
     timeout: Duration,
     last_used: Instant,
 }
@@ -167,9 +296,6 @@ impl IdleTimer {
             last_used: Instant::now(),
         }
     }
-    pub fn reset(&mut self) {
-        self.last_used = Instant::now();
-    }
     pub fn expired(&mut self, active: bool, completed: bool, now: Instant) -> bool {
         if active || completed {
             self.last_used = now;
@@ -177,6 +303,30 @@ impl IdleTimer {
         !active
             && !self.timeout.is_zero()
             && now.saturating_duration_since(self.last_used) >= self.timeout
+    }
+}
+
+#[cfg(test)]
+impl UsageSession {
+    pub(crate) fn for_test(name: &str) -> Self {
+        let key = format!(
+            "mozu-{name}-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        Self::at(
+            std::env::temp_dir().join(&key),
+            HSTRING::from(format!("Local\\{key}")),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn remove_for_test(&self) {
+        std::fs::remove_dir_all(&self.directory).unwrap();
     }
 }
 
@@ -202,20 +352,7 @@ mod tests {
 
     #[test]
     fn leases_survive_overlap_and_release_on_close() {
-        let key = format!(
-            "mozu-use-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let session = UsageSession::at(
-            std::env::temp_dir().join(&key),
-            HSTRING::from(format!("Local\\{key}")),
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let session = UsageSession::for_test("leases");
         let first = session.begin().unwrap();
         let second = session.clone().begin().unwrap();
         assert_eq!(session.inspect(|a, c| (a, c)).unwrap(), (true, false));
@@ -225,8 +362,9 @@ mod tests {
         assert_eq!(session.inspect(|a, c| (a, c)).unwrap(), (false, true));
         assert_eq!(session.inspect(|a, c| (a, c)).unwrap(), (false, false));
         session.set_paused(true).unwrap();
+        assert!(session.paused());
         assert!(session.begin().is_err());
         session.set_paused(false).unwrap();
-        std::fs::remove_dir(&session.directory).unwrap();
+        session.remove_for_test();
     }
 }

@@ -19,7 +19,6 @@ mod ui;
 use std::sync::mpsc;
 
 use anyhow::Context;
-use mozu_server::Spec;
 use mozu_speak::{SpeakOptions, Speaker};
 use speechcpp_client::Client;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -82,7 +81,7 @@ fn run() -> anyhow::Result<()> {
         .managed
         .then(|| mozu_server::UsageSession::new(client.base_url(), config.request_timeout()))
         .transpose()?;
-    let idle_timeout = std::time::Duration::from_secs(config.server.idle_timeout_secs);
+    let always_on = config.server.idle_timeout_secs == 0;
     let speaker = Speaker::new(
         client.clone(),
         mozu_speak::parse_readings(&mozu_config::readings_text()?)?,
@@ -114,20 +113,7 @@ fn run() -> anyhow::Result<()> {
     )
     .with_usage(usage.clone());
     let (control_tx, control_rx) = mpsc::channel();
-    let spec = if config.server.managed {
-        match Spec::new(&config.server, client.base_url()) {
-            Ok(spec) => Some(spec),
-            Err(e) => {
-                tracing::error!("speech.cpp を起動できません: {e:#}");
-                // 設定や speech.exe の場所の問題なので、直すまで失敗し続ける。通知しておく
-                ui.notify();
-                None
-            }
-        }
-    } else {
-        None
-    };
-    server_watch::spawn(client, ui, spec, control_rx, usage, idle_timeout);
+    server_watch::spawn(client, ui, usage, always_on, control_rx);
     spawn_quit_watch(ui)?;
     std::thread::spawn(move || app.run(rx));
 
@@ -151,7 +137,7 @@ fn spawn_quit_watch(ui: ui::UiHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// コンソールと `%APPDATA%\mozu\logs\tray.<日付>.log` の両方に出す。
+/// コンソールと、置き場の `logs\tray.<日付>.log` の両方に出す。
 /// 既定は info。`RUST_LOG=debug` にすると認識結果や読み上げる文もログに残る。
 fn init_logging(
     dir: &std::path::Path,

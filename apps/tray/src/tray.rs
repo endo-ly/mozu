@@ -30,7 +30,7 @@ pub enum ServerState {
     Up = 1,
     /// つながらない。
     Down = 2,
-    /// managed の speech.cpp を、トレイのメニューで止めている。
+    /// managed の speech.cpp を、手動で止めている。
     Stopped = 3,
     /// 未使用のため停止。次の利用で再開する。
     Sleeping = 4,

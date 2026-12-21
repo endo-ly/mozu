@@ -11,23 +11,27 @@ mozu/
 │  └─ cli/               # mozu.exe — コマンド
 ├─ crates/
 │  ├─ speechcpp-client/  # speech.cpp の HTTP API
-│  ├─ config/            # mozu-config — 設定・%APPDATA%\mozu の置き場（tray と cli で共有）
+│  ├─ config/            # mozu-config — 設定と、データの置き場（tray と cli で共有）
 │  ├─ audio/             # mozu-audio — 録音・再生（cpal）、WAV の書き出し
 │  ├─ speak/             # mozu-speak — 読み上げ。下ごしらえ（Markdown の除去・カタカナ化）→ 合成 → 届いた分から再生
-│  └─ server/            # mozu-server — speech.cpp の探索・起動・停止（managed のときだけ）
+│  └─ server/            # mozu-server — speech.cpp の探索・起動・停止と、その管理役（managed のときだけ）
 ├─ scripts/
 │  ├─ install.ps1        # リリースを取得して導入。-FromSource のときは検証・ビルドして bin\ に導入
 │  ├─ setup-speech.ps1   # speech.cpp（Windows 用 Vulkan 版）の導入・チェックサム確認・モデル選択
 │  └─ package.ps1        # 検証・ビルド・依存ライセンスの収録 → exe・文書と SHA256SUMS
-└─ bin/                  # インストール先（Git に入れない。ユーザーの PATH に入っている）
+├─ bin/                  # インストール先（Git に入れない。ユーザーの PATH に入っている）
+└─ data/                 # 開発機の置き場（Git に入れない。bin\ の隣にあれば自動で使われる。設定・声・speech.cpp・モデル・ログ）
 ```
 
 ## 決まり
 
 - **エンジンは speech.cpp。** 既定の接続先は `127.0.0.1:8012`。アプリは `speechcpp-client` で直接呼び、中継サーバーは置かない
-- **mozu は、既定ではサーバーを起動・停止しない。** 応答がなければエラーとして知らせるだけ。`[server] managed = true` のときだけ mozu-tray が起動し、終了時に止める（ジョブオブジェクトで、mozu-tray が落ちても一緒に止まる）。mozu が起動したものは既定 30 分未使用で止め、次の利用で再開する。待ち時間は `[server] idle_timeout_secs`（0 は無効）。録音から再生終了までと CLI の処理中は利用中として保護する
+- **mozu は、既定ではサーバーを起動・停止しない。** 応答がなければエラーとして知らせるだけ。`[server] managed = true` のときだけ起動・管理する。mozu が起動したものは既定 30 分未使用で止め、次の利用で再開する。待ち時間は `[server] idle_timeout_secs`（0 は無効）。録音から再生終了までと CLI の処理中は利用中として保護する
+- **speech.cpp の管理は、どのアプリにも属さない。** 持つのは `mozu-server` の管理役（`mozu server run`。画面のないプロセスで、`host.lock` により 1 つだけ）。管理役が終わると speech.cpp も止まる（ジョブオブジェクト）。tray・CLI・今後のアプリはどれも利用者で、`UsageSession` の `begin` → `wait_ready` を呼べば、止まっていても起動する。アプリを終了しても speech.cpp は止めない
+- **データの置き場は `mozu_config::data_dir()` だけで決める。** 環境変数 `MOZU_HOME`（上書き用）→ `bin\`・`target\` の隣の `data\`（あるときだけ）→ `%APPDATA%\mozu` の順。この開発機は `data\` を使い、`MOZU_HOME` は設定しない。スクリプトからは `mozu config --path` で聞く。声の実体・設定・モデルは置き場に置き、リポジトリには入れない。`git clean -x` は `data/` の声とモデルも消すので使わない
+- **手動の停止は、置き場の `usage\…\paused` を印にする**（`mozu server stop`）。`start` するまで、どのアプリも、ログオンし直しても起動しない。Windows サービスなど別のセッションからも届くよう、`Local\` の名前付きイベントは使わない
 - **外部で管理しているサーバーは起動・停止しない。** エージェントは利用者の `managed` を変更しない。本物の speech.exe で確かめるときは、サービスと別のポート・小さなモデル・CPU にする（`cargo test -p mozu-server -- --ignored`）
-- **常駐は mozu-tray 1 つ。** 新しい機能は、別の常駐アプリを作らず、ホットキーを足して tray に入れる。Windows サービスにはできない（セッション 0 ではフック・SendInput・クリップボード・トレイが使えない）
+- **利用者向けの常駐は mozu-tray 1 つ。** 新しい機能は、別の常駐アプリを作らず、ホットキーを足して tray に入れる。Windows サービスにはできない（セッション 0 ではフック・SendInput・クリップボード・トレイが使えない）
 - 共通の処理は、2 つ目の使い道ができた時点で `crates/` に移す
 - 利用者のファイル（`config.toml`・`readings.toml`）は、なければ作り、あれば通常起動や更新では書き換えない（足りない項目は既定値）。セットアップで利用者が選んだモデルだけは、バックアップを作って明示的に更新する。`config.toml` のひな形と `Config::default()` はテストで一致を確かめている
 - 録音は保存しない（`keep_last_wav = true` のときだけ直前の 1 回を残す）。認識した文字列や読み上げた文は、`RUST_LOG=debug` のときだけログに出す
@@ -45,6 +49,7 @@ cargo test -- --ignored    # speechcpp サービス・マイク・スピーカ�
 
 - 変更を入れたら上記の整形確認・clippy・テストを通す。lint はルートの `Cargo.toml` の `[workspace.lints]`、依存のバージョンは `[workspace.dependencies]` にまとめる
 - キー入力・貼り付け・トレイは自動テストにできないので、動作に関わる変更のあとは `install.ps1 -FromSource` で入れ替えて手で確かめる
+- speech.cpp の既定バージョン（`setup-speech.ps1`）と合成モデル（`mozu-config`）は、mozu のリリース時に開発機に合わせる
 - Rust 2024 edition。コメント・ログ・エラーメッセージは日本語
 
 ## 読み上げ（mozu-speak）
@@ -60,7 +65,7 @@ cargo test -- --ignored    # speechcpp サービス・マイク・スピーカ�
 | モジュール | 役割 |
 |---|---|
 | `main.rs` | 起動（二重起動の防止・ログ・設定・各スレッド）。失敗したらダイアログで知らせる |
-| `server_watch.rs` | speech.cpp の `/health` を 30 秒ごとに確かめる。managed のときは起動・再起動と、メニューからの停止・起動 |
+| `server_watch.rs` | speech.cpp の状態を確かめてアイコンに出す。managed のときは、起動時に管理役を起動し、メニューの停止・起動を伝える |
 | `ui.rs` | メインスレッドの見えないウィンドウとメッセージループ。フック・トレイ・タイマー・通知はここで動き、ほかのスレッドは `UiHandle` で知らせる |
 | `tray.rs` | トレイのアイコンとメニュー |
 | `hotkey.rs` | `WH_KEYBOARD_LL` で Ctrl+Win と Ctrl+Win+Alt を検出する（キーは横取りしない） |
