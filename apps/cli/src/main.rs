@@ -376,6 +376,7 @@ fn server(config: &Config, client: &Client, action: ServerAction) -> anyhow::Res
         }
         ServerAction::Run => mozu_server::host::run(
             &session,
+            client.base_url(),
             || mozu_server::Spec::new(&config.server, client.base_url()),
             || client.health().is_ok(),
             Duration::from_secs(config.server.idle_timeout_secs),

@@ -53,9 +53,7 @@ pub fn spawn(
                 let state = match (&health, &session) {
                     (Ok(()), _) => ServerState::Up,
                     (Err(_), Some(session)) if session.paused() => ServerState::Stopped,
-                    (Err(_), Some(_)) if host == Some(false) && failure.is_none() => {
-                        ServerState::Sleeping
-                    }
+                    (Err(_), Some(_)) if failure.is_none() => ServerState::Sleeping,
                     (Err(_), _) => ServerState::Down,
                 };
                 if last != Some(state) {
@@ -79,6 +77,7 @@ pub fn spawn(
                 }
                 // 止めない設定なのに管理役がいなければ、落ちたということなので起動し直す
                 if always_on
+                    && host == Some(false)
                     && state == ServerState::Sleeping
                     && Instant::now() >= next_launch
                     && let Some(session) = &session
@@ -103,7 +102,12 @@ pub fn spawn(
                     tracing::error!("{e:#}");
                 }
                 if signal == Control::Start {
-                    launch(session);
+                    if session.host_running() {
+                        // 管理役がオフロード待機中なら利用開始の印で裏の speech.cpp を起こす
+                        let _ = session.begin();
+                    } else {
+                        launch(session);
+                    }
                 }
             }
             next_health = Instant::now();

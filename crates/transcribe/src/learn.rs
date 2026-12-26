@@ -153,14 +153,17 @@ pub fn load_corrections(path: &Path) -> Vec<Correction> {
 
 /// 修正履歴から自動学習辞書（`learned.toml` 相当）を組み立てる。
 ///
-/// - `promote_threshold` 回以上同じ `(from, to)` が記録されたら `terms` に `to` を追加
-/// - さらに文脈非依存で誤爆しにくい語（`is_safe_replace`）かつ衝突がない場合のみ `replace` に追加
+/// - `terms`: 誤認識側（`from`）の揺れを合算し、同じ `to` が `promote_threshold` 回以上記録され、
+///   一般語フィルタ（`is_useful_term`）を通った語を追加
+/// - `replace`: 同じ `(from, to)` が `promote_threshold` 回以上記録され、
+///   文脈非依存で誤爆しにくい語（`is_safe_replace`）かつ衝突がない場合のみ追加
 pub fn build_learned_vocabulary(
     corrections: &[Correction],
     promote_threshold: usize,
 ) -> Vocabulary {
     let threshold = promote_threshold.max(1);
     let mut pair_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut to_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut from_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
 
     for c in corrections {
@@ -170,17 +173,22 @@ pub fn build_learned_vocabulary(
             continue;
         }
         *pair_counts.entry((from, to)).or_insert(0) += 1;
+        *to_counts.entry(to).or_insert(0) += 1;
         from_targets.entry(from).or_default().insert(to);
     }
 
     let mut terms_set: BTreeSet<String> = BTreeSet::new();
-    let mut replace: BTreeMap<String, String> = BTreeMap::new();
+    for (to, count) in to_counts {
+        if count >= threshold && is_useful_term(to) {
+            terms_set.insert(to.to_owned());
+        }
+    }
 
+    let mut replace: BTreeMap<String, String> = BTreeMap::new();
     for ((from, to), count) in pair_counts {
         if count < threshold {
             continue;
         }
-        terms_set.insert(to.to_owned());
         let ambiguous = from_targets
             .get(from)
             .is_some_and(|targets| targets.len() > 1);
@@ -195,6 +203,21 @@ pub fn build_learned_vocabulary(
     }
 }
 
+fn is_hiragana(c: char) -> bool {
+    ('\u{3040}'..='\u{309F}').contains(&c)
+}
+
+/// `terms`（LLM ヒント）に昇格させる価値がある語かの決定的な判定。
+/// 1 文字の語と、ひらがな・記号だけの語のみを除外する。
+fn is_useful_term(to: &str) -> bool {
+    let len = to.chars().count();
+    if !(2..=24).contains(&len) {
+        return false;
+    }
+    !to.chars()
+        .all(|c| is_hiragana(c) || c.is_ascii_punctuation() || c.is_whitespace())
+}
+
 /// `[replace]` に自動昇格しても逆誤爆しにくいかの決定的な安全判定。
 fn is_safe_replace(from: &str, to: &str) -> bool {
     let from_len = from.chars().count();
@@ -203,9 +226,9 @@ fn is_safe_replace(from: &str, to: &str) -> bool {
         return false;
     }
     // ひらがな・記号だけの語は一般語や助詞と衝突しやすいので自動置換しない
-    let all_hiragana_or_punct = from.chars().all(|c| {
-        ('\u{3040}'..='\u{309F}').contains(&c) || c.is_ascii_punctuation() || c.is_whitespace()
-    });
+    let all_hiragana_or_punct = from
+        .chars()
+        .all(|c| is_hiragana(c) || c.is_ascii_punctuation() || c.is_whitespace());
     if all_hiragana_or_punct {
         return false;
     }
@@ -314,7 +337,14 @@ mod tests {
             make("スコア破る", "score.yaml"),
             make("関西", "監査"), // 2文字なので terms のみ、replace には昇格しない
             make("関西", "監査"),
-            make("リフラ", "Riffra"), // 1回だけなので未昇格
+            // from が揺れても to が合算 2 回なら terms に昇格（replace には入らない）
+            make("ビフラ", "Riffra"),
+            make("リフラ", "Riffra"),
+            // 1文字・ひらがなのみは terms から除外される
+            make("ショー", "章"),
+            make("ショー", "章"),
+            make("あいう", "えおか"),
+            make("あいう", "えおか"),
             // 曖昧な衝突（同じ from に別の to）は replace に昇格しない
             make("テスト語", "候補A"),
             make("テスト語", "候補A"),
@@ -327,10 +357,14 @@ mod tests {
             Some("score.yaml")
         );
         assert!(!vocab.replace.contains_key("関西"));
+        assert!(!vocab.replace.contains_key("ビフラ"));
         assert!(!vocab.replace.contains_key("リフラ"));
         assert!(!vocab.replace.contains_key("テスト語"));
         assert!(vocab.terms.contains(&"score.yaml".to_owned()));
         assert!(vocab.terms.contains(&"監査".to_owned()));
+        assert!(vocab.terms.contains(&"Riffra".to_owned()));
+        assert!(!vocab.terms.contains(&"章".to_owned()));
+        assert!(!vocab.terms.contains(&"えおか".to_owned()));
 
         let toml_text = format_learned_toml(&vocab);
         let reparsed = parse_vocabulary(&toml_text).unwrap();

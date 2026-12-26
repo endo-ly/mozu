@@ -21,6 +21,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
+mod gateway;
 pub mod host;
 mod usage;
 use usage::IdleTimer;
@@ -114,6 +115,17 @@ impl Spec {
             .join(" ")
     }
 
+    /// `--port` の値だけを差し替えた複製を返す（管理役が内部ポートで起動するときに使う）。
+    pub(crate) fn with_port(&self, port: u16) -> Self {
+        let mut cloned = self.clone();
+        if let Some(pos) = cloned.args.iter().position(|a| a == "--port")
+            && let Some(slot) = cloned.args.get_mut(pos + 1)
+        {
+            *slot = port.to_string().into();
+        }
+        cloned
+    }
+
     fn build(
         config: &ServerConfig,
         base_url: &str,
@@ -170,7 +182,7 @@ fn validate_device(exe: &Path, device: &str) -> anyhow::Result<()> {
 
 /// 接続先の URL から、起動するときの host と port を取り出す。自分の PC のアドレスだけ許す
 /// （他の PC のサーバーを、こちらから起動することはできない）。
-fn host_port(base_url: &str) -> anyhow::Result<(String, u16)> {
+pub(crate) fn host_port(base_url: &str) -> anyhow::Result<(String, u16)> {
     let rest = base_url
         .strip_prefix("http://")
         .ok_or_else(|| anyhow!("[server] managed は http:// の接続先にだけ使えます: {base_url}"))?;
