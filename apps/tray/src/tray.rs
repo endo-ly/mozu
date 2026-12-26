@@ -55,6 +55,7 @@ pub enum Action {
 pub struct Paths {
     pub config: PathBuf,
     pub readings: PathBuf,
+    pub vocabulary: PathBuf,
     pub logs: PathBuf,
 }
 
@@ -66,6 +67,7 @@ pub struct Tray {
     autostart: CheckMenuItem,
     open_config: MenuItem,
     open_readings: MenuItem,
+    open_vocabulary: MenuItem,
     open_logs: MenuItem,
     quit: MenuItem,
     paths: Paths,
@@ -81,6 +83,7 @@ impl Tray {
         let autostart = CheckMenuItem::new("ログオン時に起動", true, autostart::is_enabled(), None);
         let open_config = MenuItem::new("設定ファイルを開く", true, None);
         let open_readings = MenuItem::new("読み方の辞書を開く", true, None);
+        let open_vocabulary = MenuItem::new("音声入力の辞書を開く", true, None);
         let open_logs = MenuItem::new("ログのフォルダを開く", true, None);
         let quit = MenuItem::new("終了", true, None);
         let menu = Menu::new();
@@ -93,6 +96,7 @@ impl Tray {
         items.push(&autostart);
         items.push(&open_config);
         items.push(&open_readings);
+        items.push(&open_vocabulary);
         items.push(&open_logs);
         items.push(&bottom);
         items.push(&quit);
@@ -111,6 +115,7 @@ impl Tray {
             autostart,
             open_config,
             open_readings,
+            open_vocabulary,
             open_logs,
             quit,
             paths,
@@ -164,6 +169,8 @@ impl Tray {
             Some(Action::Open(self.paths.config.clone()))
         } else if id == self.open_readings.id() {
             Some(Action::Open(self.paths.readings.clone()))
+        } else if id == self.open_vocabulary.id() {
+            Some(Action::Open(self.paths.vocabulary.clone()))
         } else if id == self.open_logs.id() {
             Some(Action::Open(self.paths.logs.clone()))
         } else if self

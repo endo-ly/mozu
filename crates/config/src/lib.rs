@@ -4,8 +4,9 @@
 //!
 //! - `config.toml` — 使い方の好み（声、速さ、マイク、言語など）
 //! - `readings.toml` — 読み方の辞書（英単語 → カタカナ）
+//! - `vocabulary.toml` — 音声入力の後処理辞書（決定的置換・固有名詞ヒント）
 //!
-//! `config.toml` は、なければ説明付きのひな形を書き出す（辞書の読み込みは `mozu-speak`）。
+//! `config.toml` は、なければ説明付きのひな形を書き出す（辞書の読み込みは `mozu-speak` / `mozu-transcribe`）。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,32 @@ paste_restore_delay_ms = 300
 
 # 直前の録音を、このファイルと同じ場所の dictation-last.wav に残す（調べもの用）
 keep_last_wav = false
+
+[dictation.postprocess]
+# 音声認識のあとに、辞書置換や OpenAI 互換 LLM で誤変換・固有名詞を補正する
+enabled = false
+
+# OpenAI 互換サーバーの URL（例: llama-server や LM Studio）。空なら vocabulary.toml の [replace] だけ適用する
+url = "http://127.0.0.1:8013"
+
+# モデル名。空なら "default" を送る（llama-server など単一モデルサーバーでは空のままでよい）
+model = ""
+
+# 認証キーを読む環境変数名（例: "OPENAI_API_KEY"）。ローカルサーバーでは空のままでよい
+api_key_env = ""
+
+# 応答を待つ上限（ミリ秒）。超えたら元の文字起こし結果をそのまま使う
+timeout_ms = 3000
+
+# 思考モード対応ローカルサーバー（llama.cpp 等）で思考トークンを切り替える拡張指定。
+# 未指定なら送信しない（OpenAI 標準 API 互換）。思考を切る場合は false を指定する
+# enable_thinking = false
+
+# この文字数未満の短い発話は LLM を呼ばずそのまま使う（0 は常に呼ぶ）
+min_chars = 6
+
+# LLM へのシステム指示。空なら既定の日本語 STT 校正プロンプトを使う
+system_prompt = ""
 "#
 );
 
@@ -146,6 +173,20 @@ pub struct DictationConfig {
     pub max_record_secs: u32,
     pub paste_restore_delay_ms: u64,
     pub keep_last_wav: bool,
+    pub postprocess: PostprocessConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostprocessConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub enable_thinking: Option<bool>,
+    pub min_chars: usize,
+    pub system_prompt: String,
 }
 
 impl Default for Config {
@@ -198,6 +239,22 @@ impl Default for DictationConfig {
             max_record_secs: 300,
             paste_restore_delay_ms: 300,
             keep_last_wav: false,
+            postprocess: PostprocessConfig::default(),
+        }
+    }
+}
+
+impl Default for PostprocessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: "http://127.0.0.1:8013".into(),
+            model: String::new(),
+            api_key_env: String::new(),
+            timeout_ms: 3000,
+            enable_thinking: None,
+            min_chars: 6,
+            system_prompt: String::new(),
         }
     }
 }
@@ -270,6 +327,10 @@ pub fn readings_path() -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join("readings.toml"))
 }
 
+pub fn vocabulary_path() -> anyhow::Result<PathBuf> {
+    Ok(data_dir()?.join("vocabulary.toml"))
+}
+
 /// 設定を読む。なければひな形を書き出して既定値を返す。
 pub fn load() -> anyhow::Result<Config> {
     let path = config_path()?;
@@ -337,6 +398,40 @@ impl ServerConfig {
     }
 }
 
+impl PostprocessConfig {
+    /// OpenAI 互換の `/v1/chat/completions` エンドポイント URL を返す。
+    /// `url` が空なら `Ok(None)`（LLM を使わず辞書置換だけ行う）。
+    pub fn chat_completions_url(&self) -> anyhow::Result<Option<String>> {
+        let value = self.url.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let parsed =
+            url::Url::parse(value).context("dictation.postprocess.url が URL ではありません")?;
+        ensure!(
+            parsed.scheme() == "http" && parsed.host_str().is_some(),
+            "dictation.postprocess.url は http:// の URL にしてください"
+        );
+        ensure!(
+            parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "dictation.postprocess.url に認証情報・クエリ・フラグメントは指定できません"
+        );
+        ensure!(parsed.port() != Some(0), "ポート 0 は使えません");
+        let trimmed = value.trim_end_matches('/');
+        let endpoint = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_owned()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
+        Ok(Some(endpoint))
+    }
+}
+
 pub fn validate_speed(speed: f32) -> anyhow::Result<()> {
     ensure!(
         speed.is_finite() && (0.25..=4.0).contains(&speed),
@@ -391,6 +486,20 @@ impl Config {
                 "managed ではモデルを 1 つ以上選んでください"
             );
         }
+        self.dictation.postprocess.chat_completions_url()?;
+        ensure!(
+            (100..=60000).contains(&self.dictation.postprocess.timeout_ms),
+            "dictation.postprocess.timeout_ms は 100〜60000 にしてください"
+        );
+        ensure!(
+            !self
+                .dictation
+                .postprocess
+                .api_key_env
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+            "dictation.postprocess.api_key_env は環境変数名にしてください"
+        );
         Ok(())
     }
 }
@@ -443,6 +552,21 @@ pub fn readings_text() -> anyhow::Result<String> {
     )
 }
 
+/// 音声入力の後処理辞書の初期作成と読み込み。既存の辞書は変更しない。
+pub fn vocabulary_text() -> anyhow::Result<String> {
+    read_or_create(
+        &vocabulary_path()?,
+        include_str!("../../../vocabulary.example.toml"),
+    )
+}
+
+/// トレイのメニューから開けるよう、なければ初期ファイルを作る。
+pub fn ensure_vocabulary() -> anyhow::Result<PathBuf> {
+    let path = vocabulary_path()?;
+    read_or_create(&path, include_str!("../../../vocabulary.example.toml"))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +613,28 @@ mod tests {
         assert_eq!(parsed.speech.voice, "sample");
         assert_eq!(parsed.speech.speed, SpeechConfig::default().speed);
         assert_eq!(parsed.dictation, DictationConfig::default());
+    }
+
+    #[test]
+    fn postprocess_url_normalization() {
+        let mut cfg = PostprocessConfig::default();
+        assert_eq!(
+            cfg.chat_completions_url().unwrap().as_deref(),
+            Some("http://127.0.0.1:8013/v1/chat/completions")
+        );
+        cfg.url = "http://127.0.0.1:8013/v1/".into();
+        assert_eq!(
+            cfg.chat_completions_url().unwrap().as_deref(),
+            Some("http://127.0.0.1:8013/v1/chat/completions")
+        );
+        cfg.url = "http://127.0.0.1:8013/v1/chat/completions".into();
+        assert_eq!(
+            cfg.chat_completions_url().unwrap().as_deref(),
+            Some("http://127.0.0.1:8013/v1/chat/completions")
+        );
+        cfg.url = "  ".into();
+        assert_eq!(cfg.chat_completions_url().unwrap(), None);
+        cfg.url = "https://example.com".into();
+        assert!(cfg.chat_completions_url().is_err());
     }
 }

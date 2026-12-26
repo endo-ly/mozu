@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use mozu_audio::{Player, Recorder};
 use mozu_config::Config;
 use mozu_speak::{SpeakOptions, Speaker};
+use mozu_transcribe::{PostprocessOptions, Postprocessor, Vocabulary};
 use speechcpp_client::{Client, TranscribeOptions};
 
 #[derive(Parser)]
@@ -87,6 +88,9 @@ enum Command {
         /// 固有名詞や表記のヒント
         #[arg(long)]
         prompt: Option<String>,
+        /// 後処理（辞書置換・LLM 校正）を飛ばして生の文字起こし結果を出力する
+        #[arg(long)]
+        no_postprocess: bool,
     },
     /// マイクで聞いて、話し終わったら文字を出力する
     Listen {
@@ -96,6 +100,14 @@ enum Command {
         /// 録音の上限（秒）
         #[arg(long, default_value_t = 60)]
         max_secs: u32,
+        /// 後処理（辞書置換・LLM 校正）を飛ばして生の文字起こし結果を出力する
+        #[arg(long)]
+        no_postprocess: bool,
+    },
+    /// 文章に文字起こし後処理（vocabulary.toml・LLM 校正）を試す
+    Postprocess {
+        /// 校正する文章。省略するか "-" なら標準入力から読む
+        text: Vec<String>,
     },
     /// 使える声の一覧
     Voices,
@@ -275,14 +287,18 @@ fn run(command: Command) -> anyhow::Result<()> {
             file,
             language,
             prompt,
+            no_postprocess,
         } => {
             let wav = read_as_wav(&file)?;
             let options = transcribe_options(&config, language, prompt);
-            println!("{}", client.transcribe(&wav, &options)?.trim());
+            let raw = client.transcribe(&wav, &options)?;
+            let out = apply_postprocess(&config, raw.trim(), no_postprocess);
+            println!("{out}");
         }
         Command::Listen {
             silence_ms,
             max_secs,
+            no_postprocess,
         } => {
             anyhow::ensure!(
                 (1..=1800).contains(&max_secs),
@@ -294,7 +310,22 @@ fn run(command: Command) -> anyhow::Result<()> {
             );
             let wav = listen(&config, Duration::from_millis(silence_ms), max_secs)?;
             let options = transcribe_options(&config, None, None);
-            println!("{}", client.transcribe(&wav, &options)?.trim());
+            let raw = client.transcribe(&wav, &options)?;
+            let out = apply_postprocess(&config, raw.trim(), no_postprocess);
+            println!("{out}");
+        }
+        Command::Postprocess { text } => {
+            let text = text_or_stdin(&text)?;
+            let vocab = mozu_transcribe::parse_vocabulary(&mozu_config::vocabulary_text()?)?;
+            let pp = Postprocessor::new(postprocess_options(&config.dictation.postprocess)?);
+            let res = pp.process_force(text.trim(), &vocab);
+            tracing::info!(
+                "後処理しました ({} ms, 辞書: {}, LLM: {})",
+                res.elapsed.as_millis(),
+                if res.replaced { "あり" } else { "なし" },
+                if res.llm_used { "あり" } else { "なし" },
+            );
+            println!("{}", res.text);
         }
         Command::Voices => {
             for model in client.models()?.iter().filter(|m| m.task == "synthesis") {
@@ -383,7 +414,7 @@ fn text_or_stdin(args: &[String]) -> anyhow::Result<String> {
         return Ok(args.join(" "));
     }
     if std::io::stdin().is_terminal() {
-        bail!("読み上げる文章を引数か標準入力で渡してください");
+        bail!("文章を引数か標準入力で渡してください");
     }
     let mut text = String::new();
     std::io::stdin()
@@ -428,6 +459,51 @@ fn resolve_instructions(
             Some(format!("{base}{sep}{extra}"))
         }
     }
+}
+
+fn postprocess_options(cfg: &mozu_config::PostprocessConfig) -> anyhow::Result<PostprocessOptions> {
+    Ok(PostprocessOptions {
+        enabled: cfg.enabled,
+        endpoint: cfg.chat_completions_url()?,
+        model: cfg.model.clone(),
+        api_key_env: cfg.api_key_env.clone(),
+        timeout: Duration::from_millis(cfg.timeout_ms),
+        enable_thinking: cfg.enable_thinking,
+        min_chars: cfg.min_chars,
+        system_prompt: cfg.system_prompt.clone(),
+    })
+}
+
+fn apply_postprocess(config: &Config, text: &str, disabled_by_flag: bool) -> String {
+    if disabled_by_flag || !config.dictation.postprocess.enabled || text.is_empty() {
+        return text.to_owned();
+    }
+    let vocab =
+        match mozu_config::vocabulary_text().and_then(|s| mozu_transcribe::parse_vocabulary(&s)) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("{e:#}。辞書なしで後処理を行います");
+                Vocabulary::default()
+            }
+        };
+    let opts = match postprocess_options(&config.dictation.postprocess) {
+        Ok(opts) => opts,
+        Err(e) => {
+            tracing::warn!("後処理の設定が不正なため元の結果を使います: {e:#}");
+            return text.to_owned();
+        }
+    };
+    let pp = Postprocessor::new(opts);
+    let res = pp.process(text, &vocab);
+    if res.llm_used || res.replaced {
+        tracing::info!(
+            "後処理しました ({} ms, 辞書: {}, LLM: {})",
+            res.elapsed.as_millis(),
+            if res.replaced { "あり" } else { "なし" },
+            if res.llm_used { "あり" } else { "なし" },
+        );
+    }
+    res.text
 }
 
 fn transcribe_options(

@@ -31,7 +31,7 @@ $assets = [ordered]@{
     'mozu.exe' = 'mozu.exe'; 'mozu-tray.exe' = 'mozu-tray.exe'
     'README.md' = 'README.md'; 'LICENSE-MIT' = 'LICENSE-MIT'; 'LICENSE-APACHE' = 'LICENSE-APACHE'
     'THIRD-PARTY-NOTICES.md' = 'THIRD-PARTY-NOTICES.md'; 'DEPENDENCIES.txt' = 'DEPENDENCIES.txt'
-    'readings.example.toml' = 'readings.example.toml'
+    'readings.example.toml' = 'readings.example.toml'; 'vocabulary.example.toml' = 'vocabulary.example.toml'
     'install.ps1' = 'scripts/install.ps1'; 'setup-speech.ps1' = 'scripts/setup-speech.ps1'
 }
 

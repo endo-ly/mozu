@@ -14,6 +14,7 @@ mozu/
 │  ├─ config/            # mozu-config — 設定と、データの置き場（tray と cli で共有）
 │  ├─ audio/             # mozu-audio — 録音・再生（cpal）、WAV の書き出し
 │  ├─ speak/             # mozu-speak — 読み上げ。下ごしらえ（Markdown の除去・カタカナ化）→ 合成 → 届いた分から再生
+│  ├─ transcribe/        # mozu-transcribe — 文字起こし後処理（vocabulary.toml の決定的置換 → OpenAI 互換 LLM 校正）
 │  └─ server/            # mozu-server — speech.cpp の探索・起動・停止と、その管理役（managed のときだけ）
 ├─ scripts/
 │  ├─ install.ps1        # リリースを取得して導入。-FromSource のときは検証・ビルドして bin\ に導入
@@ -33,7 +34,7 @@ mozu/
 - **外部で管理しているサーバーは起動・停止しない。** エージェントは利用者の `managed` を変更しない。本物の speech.exe で確かめるときは、サービスと別のポート・小さなモデル・CPU にする（`cargo test -p mozu-server -- --ignored`）
 - **利用者向けの常駐は mozu-tray 1 つ。** 新しい機能は、別の常駐アプリを作らず、ホットキーを足して tray に入れる。Windows サービスにはできない（セッション 0 ではフック・SendInput・クリップボード・トレイが使えない）
 - 共通の処理は、2 つ目の使い道ができた時点で `crates/` に移す
-- 利用者のファイル（`config.toml`・`readings.toml`）は、なければ作り、あれば通常起動や更新では書き換えない（足りない項目は既定値）。セットアップで利用者が選んだモデルだけは、バックアップを作って明示的に更新する。`config.toml` のひな形と `Config::default()` はテストで一致を確かめている
+- 利用者のファイル（`config.toml`・`readings.toml`・`vocabulary.toml`）は、なければ作り、あれば通常起動や更新では書き換えない（足りない項目は既定値）。セットアップで利用者が選んだモデルだけは、バックアップを作って明示的に更新する。`config.toml` のひな形と `Config::default()` はテストで一致を確かめている
 - 録音は保存しない（`keep_last_wav = true` のときだけ直前の 1 回を残す）。認識した文字列や読み上げた文は、`RUST_LOG=debug` のときだけログに出す
 - `mozu` コマンドは、ログを標準エラー、結果（文字起こし・`--show`）を標準出力に出す
 

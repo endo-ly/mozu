@@ -60,11 +60,11 @@ try {
     $stage = Join-Path $root 'dist/release'
     New-Item -ItemType Directory -Force $stage | Out-Null
     $files = @('mozu.exe', 'mozu-tray.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE',
-        'THIRD-PARTY-NOTICES.md', 'DEPENDENCIES.txt', 'readings.example.toml', 'install.ps1', 'setup-speech.ps1')
+        'THIRD-PARTY-NOTICES.md', 'DEPENDENCIES.txt', 'readings.example.toml', 'vocabulary.example.toml', 'install.ps1', 'setup-speech.ps1')
     foreach ($file in @('mozu.exe', 'mozu-tray.exe')) {
         Copy-Item (Join-Path $root "target/x86_64-pc-windows-msvc/release/$file") $stage -Force
     }
-    foreach ($file in @('README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.md', 'readings.example.toml')) {
+    foreach ($file in @('README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.md', 'readings.example.toml', 'vocabulary.example.toml')) {
         Copy-Item (Join-Path $root $file) $stage -Force
     }
     foreach ($file in @('install.ps1', 'setup-speech.ps1')) {

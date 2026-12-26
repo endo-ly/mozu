@@ -15,6 +15,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 mozu-audio = { workspace = true }
 mozu-config = { workspace = true }
+mozu-transcribe = { workspace = true }
 mozu-server = { workspace = true }
 mozu-speak = { workspace = true }
 speechcpp-client = { workspace = true }

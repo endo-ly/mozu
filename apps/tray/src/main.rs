@@ -61,6 +61,7 @@ fn run() -> anyhow::Result<()> {
     let paths = tray::Paths {
         config: mozu_config::config_path()?,
         readings: mozu_config::readings_path()?,
+        vocabulary: mozu_config::ensure_vocabulary()?,
         logs: logs.clone(),
     };
     tracing::info!("設定: {}", paths.config.display());

@@ -5,6 +5,7 @@ members = [
   "crates/audio",
   "crates/speak",
   "crates/server",
+  "crates/transcribe",
   "apps/tray",
   "apps/cli",
 ]
@@ -23,6 +24,7 @@ mozu-config = { path = "crates/config" }
 mozu-audio = { path = "crates/audio" }
 mozu-speak = { path = "crates/speak" }
 mozu-server = { path = "crates/server" }
+mozu-transcribe = { path = "crates/transcribe" }
 anyhow = "1.0.104"
 arboard = { version = "3.6.1", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }

@@ -851,6 +851,7 @@ dependencies = [
  "mozu-config",
  "mozu-server",
  "mozu-speak",
+ "mozu-transcribe",
  "speechcpp-client",
  "tracing",
  "tracing-subscriber",
@@ -890,6 +891,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mozu-transcribe"
+version = "2026.12.21"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "mozu-tray"
 version = "2026.12.21"
 dependencies = [
@@ -899,6 +912,7 @@ dependencies = [
  "mozu-config",
  "mozu-server",
  "mozu-speak",
+ "mozu-transcribe",
  "png",
  "speechcpp-client",
  "tracing",

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use mozu_audio::{Recorder, Recording};
 use mozu_config::DictationConfig;
+use mozu_transcribe::{PostprocessOptions, Postprocessor, Vocabulary};
 use speechcpp_client::{Client, TranscribeOptions};
 
 use crate::insert::{self, Target};
@@ -57,6 +58,7 @@ impl State {
 pub struct App {
     config: DictationConfig,
     client: Client,
+    postprocessor: Postprocessor,
     options: TranscribeOptions,
     last_wav: Option<PathBuf>,
     events: Sender<Event>,
@@ -74,6 +76,24 @@ impl App {
         ui: UiHandle,
         reader: Reader,
     ) -> Self {
+        let postprocess = &config.postprocess;
+        let endpoint = match postprocess.chat_completions_url() {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::warn!("後処理 URL が不正なため LLM 校正を無効にします: {e:#}");
+                None
+            }
+        };
+        let postprocessor = Postprocessor::new(PostprocessOptions {
+            enabled: postprocess.enabled,
+            endpoint,
+            model: postprocess.model.clone(),
+            api_key_env: postprocess.api_key_env.clone(),
+            timeout: Duration::from_millis(postprocess.timeout_ms),
+            enable_thinking: postprocess.enable_thinking,
+            min_chars: postprocess.min_chars,
+            system_prompt: postprocess.system_prompt.clone(),
+        });
         let options = TranscribeOptions {
             language: Some(config.language.clone()),
             prompt: Some(config.prompt.clone()),
@@ -82,6 +102,7 @@ impl App {
         Self {
             config,
             client,
+            postprocessor,
             options,
             last_wav,
             events,
@@ -227,6 +248,7 @@ impl App {
     ) {
         let usage = self.usage.clone();
         let client = self.client.clone();
+        let postprocessor = self.postprocessor.clone();
         let options = self.options.clone();
         let last_wav = self.last_wav.clone();
         let restore_delay = Duration::from_millis(self.config.paste_restore_delay_ms);
@@ -260,7 +282,33 @@ impl App {
                     anyhow::bail!("何も認識されませんでした");
                 }
 
-                insert::insert(text, target, restore_delay)
+                let final_text = if postprocessor.is_enabled() {
+                    let vocab = match mozu_config::vocabulary_text()
+                        .and_then(|s| mozu_transcribe::parse_vocabulary(&s))
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("{e:#}。辞書なしで後処理を行います");
+                            Vocabulary::default()
+                        }
+                    };
+                    let res = postprocessor.process(text, &vocab);
+                    if res.llm_used || res.replaced {
+                        tracing::info!(
+                            "後処理しました ({} 文字, {} ms, 辞書: {}, LLM: {})",
+                            res.text.chars().count(),
+                            res.elapsed.as_millis(),
+                            if res.replaced { "あり" } else { "なし" },
+                            if res.llm_used { "あり" } else { "なし" },
+                        );
+                        tracing::debug!("後処理結果: {}", res.text);
+                    }
+                    res.text
+                } else {
+                    text.to_owned()
+                };
+
+                insert::insert(&final_text, target, restore_delay)
             })();
             if let Err(e) = result {
                 sound::play(Cue::Error);

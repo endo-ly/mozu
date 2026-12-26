@@ -1,0 +1,19 @@
+# 音声入力の後処理で使う辞書（固有名詞・誤認識の補正）の例。
+#
+# 初回は、このファイルの内容が置き場の vocabulary.toml にコピーされる。
+# 使うのは vocabulary.toml の方で、ここは例。自由に足したり直したりしてよい
+# （mozu を更新しても vocabulary.toml は書き換わらない）。トレイのメニュー「音声入力の辞書を開く」で開ける。
+#
+# - terms は [dictation.postprocess] が有効なとき、LLM に文脈ヒントとして渡す固有名詞・技術用語
+# - [replace] は LLM を使わず確実に置き換える語（長い見出しから順に一致した箇所を置換）
+
+terms = [
+  "mozu",
+  "speech.cpp",
+  "T3 Code",
+  "VRAM",
+  "GGUF",
+]
+
+[replace]
+# "誤認識される語" = "正しい表記"
