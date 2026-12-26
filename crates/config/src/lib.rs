@@ -128,6 +128,9 @@ min_chars = 6
 
 # LLM へのシステム指示。空なら既定の日本語 STT 校正プロンプトを使う
 system_prompt = ""
+
+# 貼り付け直後の手直しを自動検出して corrections.jsonl / learned.toml へ学習するか（mozu-tray）
+auto_learn = true
 "#
 );
 
@@ -187,6 +190,7 @@ pub struct PostprocessConfig {
     pub enable_thinking: Option<bool>,
     pub min_chars: usize,
     pub system_prompt: String,
+    pub auto_learn: bool,
 }
 
 impl Default for Config {
@@ -255,6 +259,7 @@ impl Default for PostprocessConfig {
             enable_thinking: None,
             min_chars: 6,
             system_prompt: String::new(),
+            auto_learn: true,
         }
     }
 }
@@ -329,6 +334,14 @@ pub fn readings_path() -> anyhow::Result<PathBuf> {
 
 pub fn vocabulary_path() -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join("vocabulary.toml"))
+}
+
+pub fn learned_vocabulary_path() -> anyhow::Result<PathBuf> {
+    Ok(data_dir()?.join("learned.toml"))
+}
+
+pub fn corrections_path() -> anyhow::Result<PathBuf> {
+    Ok(data_dir()?.join("corrections.jsonl"))
 }
 
 /// 設定を読む。なければひな形を書き出して既定値を返す。
@@ -558,6 +571,16 @@ pub fn vocabulary_text() -> anyhow::Result<String> {
         &vocabulary_path()?,
         include_str!("../../../vocabulary.example.toml"),
     )
+}
+
+/// 自動学習辞書（`learned.toml`）があれば読む。なければ `None`。
+pub fn learned_vocabulary_text() -> anyhow::Result<Option<String>> {
+    let path = learned_vocabulary_path()?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("{} を読めません", path.display())),
+    }
 }
 
 /// トレイのメニューから開けるよう、なければ初期ファイルを作る。

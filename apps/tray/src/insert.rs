@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_C, VK_CONTROL,
     VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 /// Ctrl+C を送ってからクリップボードが変わるのを待つ上限。
 const COPY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -30,6 +30,15 @@ unsafe impl Send for Target {}
 impl Target {
     pub fn foreground() -> Self {
         Self(unsafe { GetForegroundWindow() }.0 as isize)
+    }
+
+    pub fn title(self) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(self.hwnd(), &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
     }
 
     fn hwnd(self) -> HWND {

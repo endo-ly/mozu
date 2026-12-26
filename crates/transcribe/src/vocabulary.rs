@@ -18,6 +18,23 @@ pub struct Vocabulary {
     pub replace: BTreeMap<String, String>,
 }
 
+impl Vocabulary {
+    /// 自動学習辞書（`learned`）の上に、利用者手書き辞書（`self`）を優先して重ねる。
+    pub fn overlay_on(&self, learned: &Vocabulary) -> Vocabulary {
+        let mut terms = self.terms.clone();
+        for term in &learned.terms {
+            if !terms.iter().any(|existing| existing == term) {
+                terms.push(term.clone());
+            }
+        }
+        let mut replace = learned.replace.clone();
+        for (k, v) in &self.replace {
+            replace.insert(k.clone(), v.clone());
+        }
+        Vocabulary { terms, replace }
+    }
+}
+
 /// `vocabulary.toml` の文字列を解釈する。
 pub fn parse_vocabulary(text: &str) -> anyhow::Result<Vocabulary> {
     toml::from_str(text).context("vocabulary.toml の書き方が違います")

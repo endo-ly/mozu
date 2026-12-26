@@ -316,7 +316,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         }
         Command::Postprocess { text } => {
             let text = text_or_stdin(&text)?;
-            let vocab = mozu_transcribe::parse_vocabulary(&mozu_config::vocabulary_text()?)?;
+            let vocab = load_merged_vocabulary()?;
             let pp = Postprocessor::new(postprocess_options(&config.dictation.postprocess)?);
             let res = pp.process_force(text.trim(), &vocab);
             tracing::info!(
@@ -474,18 +474,31 @@ fn postprocess_options(cfg: &mozu_config::PostprocessConfig) -> anyhow::Result<P
     })
 }
 
+fn load_merged_vocabulary() -> anyhow::Result<Vocabulary> {
+    let user = mozu_transcribe::parse_vocabulary(&mozu_config::vocabulary_text()?)?;
+    match mozu_config::learned_vocabulary_text()? {
+        Some(text) => match mozu_transcribe::parse_vocabulary(&text) {
+            Ok(learned) => Ok(user.overlay_on(&learned)),
+            Err(e) => {
+                tracing::warn!("自動学習辞書を読めません: {e:#}");
+                Ok(user)
+            }
+        },
+        None => Ok(user),
+    }
+}
+
 fn apply_postprocess(config: &Config, text: &str, disabled_by_flag: bool) -> String {
     if disabled_by_flag || !config.dictation.postprocess.enabled || text.is_empty() {
         return text.to_owned();
     }
-    let vocab =
-        match mozu_config::vocabulary_text().and_then(|s| mozu_transcribe::parse_vocabulary(&s)) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("{e:#}。辞書なしで後処理を行います");
-                Vocabulary::default()
-            }
-        };
+    let vocab = match load_merged_vocabulary() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("{e:#}。辞書なしで後処理を行います");
+            Vocabulary::default()
+        }
+    };
     let opts = match postprocess_options(&config.dictation.postprocess) {
         Ok(opts) => opts,
         Err(e) => {

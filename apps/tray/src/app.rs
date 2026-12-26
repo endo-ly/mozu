@@ -18,6 +18,7 @@ use crate::reader::Reader;
 use crate::sound::{self, Cue};
 use crate::tray::Activity;
 use crate::ui::UiHandle;
+use crate::watch_edit;
 
 /// 録音開始の音を鳴らすまでの待ち。Ctrl+Win に続けて Alt を押した（読み上げの合図）ときに、
 /// 録音開始の音が一瞬鳴ってしまわないようにする。
@@ -249,6 +250,7 @@ impl App {
         let usage = self.usage.clone();
         let client = self.client.clone();
         let postprocessor = self.postprocessor.clone();
+        let auto_learn = self.config.postprocess.enabled && self.config.postprocess.auto_learn;
         let options = self.options.clone();
         let last_wav = self.last_wav.clone();
         let restore_delay = Duration::from_millis(self.config.paste_restore_delay_ms);
@@ -283,15 +285,7 @@ impl App {
                 }
 
                 let final_text = if postprocessor.is_enabled() {
-                    let vocab = match mozu_config::vocabulary_text()
-                        .and_then(|s| mozu_transcribe::parse_vocabulary(&s))
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::warn!("{e:#}。辞書なしで後処理を行います");
-                            Vocabulary::default()
-                        }
-                    };
+                    let vocab = load_merged_vocabulary();
                     let res = postprocessor.process(text, &vocab);
                     if res.llm_used || res.replaced {
                         tracing::info!(
@@ -308,7 +302,11 @@ impl App {
                     text.to_owned()
                 };
 
-                insert::insert(&final_text, target, restore_delay)
+                insert::insert(&final_text, target, restore_delay)?;
+                if auto_learn {
+                    watch_edit::spawn(final_text, target);
+                }
+                Ok(())
             })();
             if let Err(e) = result {
                 sound::play(Cue::Error);
@@ -317,4 +315,27 @@ impl App {
             let _ = events.send(Event::Done);
         });
     }
+}
+
+fn load_merged_vocabulary() -> Vocabulary {
+    let user =
+        match mozu_config::vocabulary_text().and_then(|s| mozu_transcribe::parse_vocabulary(&s)) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("{e:#}。辞書なしで後処理を行います");
+                Vocabulary::default()
+            }
+        };
+    let learned = match mozu_config::learned_vocabulary_text().and_then(|opt| {
+        opt.map(|s| mozu_transcribe::parse_vocabulary(&s))
+            .transpose()
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => return user,
+        Err(e) => {
+            tracing::warn!("自動学習辞書を読めません: {e:#}");
+            return user;
+        }
+    };
+    user.overlay_on(&learned)
 }

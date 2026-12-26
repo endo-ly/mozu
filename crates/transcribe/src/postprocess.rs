@@ -13,9 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::vocabulary::{Vocabulary, apply_replacements};
 
-/// 既定の音声認識後処理システムプロンプト。
+/// 既定の音声認識後処理システムプロンプト（用語リストなし）。
 const DEFAULT_SYSTEM_PROMPT: &str = "\
-これは音声認識の出力です。誤認識と思われる箇所だけを文脈から修正してください。\
+これは音声認識の出力です。発音が似ている別の漢字や単語への誤認識だけを文脈から修正してください。\
+元の口調や表現は変えず、修正後のテキストのみを出力してください。";
+
+/// 既定の音声認識後処理システムプロンプト（用語リストあり）。
+const DEFAULT_SYSTEM_PROMPT_WITH_TERMS: &str = "\
+これは音声認識の出力です。発音が似ている別の漢字や単語への誤認識だけを、文脈と下の用語リストから修正してください。\
 元の口調や表現は変えず、修正後のテキストのみを出力してください。";
 
 /// 後処理器の動作オプション（`mozu-config` に依存しない独立した設定値）。
@@ -240,12 +245,6 @@ impl Postprocessor {
 
 fn build_messages(custom_prompt: &str, vocab: &Vocabulary, input: &str) -> Vec<ChatMessage> {
     let custom = custom_prompt.trim();
-    let mut system = if custom.is_empty() {
-        DEFAULT_SYSTEM_PROMPT.to_owned()
-    } else {
-        custom.to_owned()
-    };
-
     let terms: Vec<&str> = vocab
         .terms
         .iter()
@@ -253,6 +252,14 @@ fn build_messages(custom_prompt: &str, vocab: &Vocabulary, input: &str) -> Vec<C
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let mut system = if !custom.is_empty() {
+        custom.to_owned()
+    } else if terms.is_empty() {
+        DEFAULT_SYSTEM_PROMPT.to_owned()
+    } else {
+        DEFAULT_SYSTEM_PROMPT_WITH_TERMS.to_owned()
+    };
+
     if !terms.is_empty() {
         system.push_str("\n\nよく使う固有名詞・技術用語:\n");
         for term in terms {

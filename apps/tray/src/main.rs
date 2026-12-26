@@ -15,6 +15,7 @@ mod server_watch;
 mod sound;
 mod tray;
 mod ui;
+mod watch_edit;
 
 use std::sync::mpsc;
 
