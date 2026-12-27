@@ -1,6 +1,7 @@
-# speech.cpp（音声認識・合成のエンジン）を mozu 用に入れる。
+﻿# speech.cpp（音声認識・合成のエンジン）を mozu 用に入れる。
 #   powershell -NoProfile -File scripts\setup-speech.ps1                  # 本体（Windows 用 Vulkan 版）を入れ、モデルを選ぶ
 #   powershell -NoProfile -File scripts\setup-speech.ps1 -EnableManaged   # 入れたあと、設定の [server] managed を true にする
+#   powershell -NoProfile -File scripts\setup-speech.ps1 -UseExisting     # すでに導入済みの speech.exe を使ってモデルだけ選ぶ
 #   powershell -NoProfile -File scripts\setup-speech.ps1 -NoModels        # 本体だけ（モデルは初めて使うときに取得される）
 #
 # 入れる場所は %APPDATA%\mozu\speech（bin\ と models\）。リポジトリに data\ があれば data\speech（場所は mozu が決める）。ほかの場所に入っている speech.cpp には触らない。
@@ -9,9 +10,10 @@ param(
     [string]$Dir,
     [switch]$NoModels,
     [switch]$EnableManaged,
+    [switch]$UseExisting,
     [switch]$NoRestart,
     [switch]$Force,
-    [string]$Version = 'v0.20.0',
+    [string]$Version = 'latest',
     [string[]]$Models,
     [string]$Mozu
 )
@@ -105,7 +107,19 @@ $exe = Join-Path $bin 'speech.exe'
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw '64bit の Windows だけに対応しています' }
 
-if ((Test-Path $exe) -and -not $Force) {
+$useExternalModelDir = $false
+if ($UseExisting) {
+    if (-not (Test-Path $exe)) {
+        $found = Get-Command speech.exe -ErrorAction SilentlyContinue
+        if (-not $found) { throw '既存の speech.exe が見つかりません。-UseExisting を外して導入してください' }
+        $exe = $found.Source
+        $useExternalModelDir = $true
+    }
+    $versionText = & $exe --version
+    if ($LASTEXITCODE -ne 0) { throw 'speech.cpp のバージョンを取得できません' }
+    Write-Host "== 既存の speech.cpp を使います: $exe ($($versionText | Select-Object -First 1))" -ForegroundColor Cyan
+}
+elseif ((Test-Path $exe) -and -not $Force) {
     $versionText = & $exe --version
     if ($LASTEXITCODE -ne 0) { throw 'speech.cpp のバージョンを取得できません' }
     Write-Host "== speech.cpp は入っています: $($versionText | Select-Object -First 1)（入れ直すときは -Force）" -ForegroundColor Cyan
@@ -164,7 +178,9 @@ try { & $exe devices; if ($LASTEXITCODE -ne 0) { throw 'デバイスの取得に
 
 $previousModelDir = $env:SPEECH_MODEL_DIR
 try {
-    $env:SPEECH_MODEL_DIR = [IO.Path]::GetFullPath((Join-Path $Dir 'models'))
+    if (-not $useExternalModelDir) {
+        $env:SPEECH_MODEL_DIR = [IO.Path]::GetFullPath((Join-Path $Dir 'models'))
+    }
     $catalog = Get-SpeechCatalog $exe
     $selection = @(Select-SpeechModels $catalog $Models)
     if (-not $selection.Count) { throw 'モデルを 1 つ以上選んでください' }
@@ -179,7 +195,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'モデルの取得に失敗しました。設定は更新していません' }
     }
     if (-not (Test-Path -LiteralPath $Mozu)) { throw "設定の保存に mozu.exe が必要です: $Mozu" }
-    $configureArgs = @('configure-models', '--model-dir', $env:SPEECH_MODEL_DIR, '--exe', [IO.Path]::GetFullPath($exe))
+    $configureArgs = @('configure-models', '--exe', [IO.Path]::GetFullPath($exe))
+    if (-not $useExternalModelDir) {
+        $configureArgs += @('--model-dir', $env:SPEECH_MODEL_DIR)
+    }
     if ($EnableManaged) { $configureArgs += '--managed' }
     $recognizerNames = @($selection | ForEach-Object { ($_ -split ':')[0] })
     $languages = @($catalog.models | Where-Object { $_.task -eq 'recognition' -and $_.name -in $recognizerNames } | ForEach-Object { $_.languages })

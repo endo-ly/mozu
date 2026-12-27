@@ -90,6 +90,7 @@ impl Spec {
             )
         })?;
         validate_device(&exe, &config.device)?;
+        validate_models(&exe, &config.models)?;
         let voices_dir = if config.voices_dir.is_empty() {
             default_voices_dir()?
         } else {
@@ -178,6 +179,65 @@ fn validate_device(exe: &Path, device: &str) -> anyhow::Result<()> {
         "server.device に対応するデバイスがありません: {device}"
     );
     Ok(())
+}
+
+/// `config.models` が `speech.exe` のカタログに存在するかを確かめる。
+/// カタログを取得できない場合は判定を飛ばして起動側へ委ねる。
+fn validate_models(exe: &Path, models: &[String]) -> anyhow::Result<()> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    let Ok(output) = Command::new(exe)
+        .args(["models", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Ok(());
+    };
+    if !output.status.success() {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return Ok(());
+    };
+    let Some(supported) = collect_catalog_models(&value) else {
+        return Ok(());
+    };
+    let unknown: Vec<&str> = models
+        .iter()
+        .map(String::as_str)
+        .filter(|m| !supported.contains(*m))
+        .collect();
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "server.models に speech.exe が対応していないモデルがあります: {}（`pwsh scripts\\setup-speech.ps1` で選び直すか、speech.cpp を更新してください）",
+        unknown.join(", ")
+    );
+    Ok(())
+}
+
+fn collect_catalog_models(
+    catalog: &serde_json::Value,
+) -> Option<std::collections::HashSet<String>> {
+    let items = catalog.get("models")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut names = std::collections::HashSet::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        names.insert(name.to_owned());
+        if let Some(files) = item.get("files").and_then(serde_json::Value::as_array) {
+            for file in files {
+                if let Some(ty) = file.get("type").and_then(serde_json::Value::as_str) {
+                    names.insert(format!("{name}:{ty}"));
+                }
+            }
+        }
+    }
+    Some(names)
 }
 
 /// 接続先の URL から、起動するときの host と port を取り出す。自分の PC のアドレスだけ許す
@@ -465,7 +525,7 @@ mod tests {
             [
                 "serve",
                 mozu_config::DEFAULT_SYNTHESIS_MODEL,
-                "qwen3-asr-1.7b",
+                mozu_config::DEFAULT_RECOGNITION_MODEL,
                 "silero-vad",
                 "--host",
                 "127.0.0.1",
@@ -475,5 +535,27 @@ mod tests {
                 "auto"
             ]
         );
+    }
+
+    #[test]
+    fn collect_catalog_models_accepts_base_and_quant_names() {
+        let json = serde_json::json!({
+            "models": [
+                {
+                    "name": "cohere-transcribe-2.0",
+                    "files": [{ "type": "q8_0" }, { "type": "f16" }]
+                },
+                {
+                    "name": "silero-vad",
+                    "files": [{ "type": "f32" }]
+                }
+            ]
+        });
+        let names = collect_catalog_models(&json).unwrap();
+        assert!(names.contains("cohere-transcribe-2.0"));
+        assert!(names.contains("cohere-transcribe-2.0:q8_0"));
+        assert!(names.contains("cohere-transcribe-2.0:f16"));
+        assert!(names.contains("silero-vad"));
+        assert!(!names.contains("unknown-model"));
     }
 }

@@ -47,7 +47,7 @@ enum Command {
         #[arg(long)]
         managed: bool,
         #[arg(long)]
-        model_dir: PathBuf,
+        model_dir: Option<PathBuf>,
         #[arg(long)]
         exe: PathBuf,
         #[arg(long, num_args = 1..)]
@@ -211,7 +211,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         languages,
     } = command
     {
-        return mozu_config::save_models(&models, managed, &model_dir, &exe, &languages);
+        return mozu_config::save_models(&models, managed, model_dir.as_deref(), &exe, &languages);
     }
     let config = mozu_config::load()?;
     let client = Client::new(config.server.base_url()?, config.request_timeout());

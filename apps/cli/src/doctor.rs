@@ -213,7 +213,11 @@ fn check_models(config: &Config, client: &Client) -> Vec<Check> {
         ));
     }
     for (task, label, example) in [
-        ("recognition", "認識モデル", "qwen3-asr-1.7b"),
+        (
+            "recognition",
+            "認識モデル",
+            mozu_config::DEFAULT_RECOGNITION_MODEL,
+        ),
         (
             "synthesis",
             "合成モデル",

@@ -53,7 +53,8 @@ pwsh "$env:LOCALAPPDATA\Programs\mozu\scripts\setup-speech.ps1" -EnableManaged
 | オプション | 説明 |
 | --- | --- |
 | `-EnableManaged` | `speech.cpp` の起動・停止を mozu に任せる（省略時は外部で起動しておく前提） |
-| `-Version <tag>` | 導入する `speech.cpp` のバージョンを指定する（`latest` で最新版） |
+| `-UseExisting` | 導入済みの `speech.exe` を使い、モデル選択と設定保存だけ行う |
+| `-Version <tag>` | 導入する `speech.cpp` のバージョンを指定する（既定は `latest`） |
 | `-Force` | 既存の `speech.cpp` を再インストールする |
 
 ### 動作確認

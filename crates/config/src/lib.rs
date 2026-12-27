@@ -22,8 +22,18 @@ macro_rules! default_synthesis_model {
     };
 }
 
+/// 既定の認識モデル。ひな形の `concat!` でも使うためマクロにする。
+macro_rules! default_recognition_model {
+    () => {
+        "cohere-transcribe-2.0"
+    };
+}
+
 /// 既定の合成モデル（speech.cpp のカタログ名）。
 pub const DEFAULT_SYNTHESIS_MODEL: &str = default_synthesis_model!();
+
+/// 既定の認識モデル（speech.cpp のカタログ名）。
+pub const DEFAULT_RECOGNITION_MODEL: &str = default_recognition_model!();
 
 /// 初回に書き出す設定ファイル。値は `Config::default()` と一致させる（テストで確認）。
 const CONFIG_TEMPLATE: &str = concat!(
@@ -73,7 +83,9 @@ model_dir = ""
 # 起動するモデル（合成・認識・検出を 1 つずつ）。初めて使うときに自動で取得される
 models = [""#,
     default_synthesis_model!(),
-    r#"", "qwen3-asr-1.7b", "silero-vad"]
+    r#"", ""#,
+    default_recognition_model!(),
+    r#"", "silero-vad"]
 
 # 動かす先。auto（最初の GPU、なければ CPU）/ gpu / cpu / speech devices に出る名前
 device = "auto"
@@ -224,9 +236,13 @@ impl Default for ServerConfig {
             idle_timeout_secs: 1800,
             exe: String::new(),
             model_dir: String::new(),
-            models: [DEFAULT_SYNTHESIS_MODEL, "qwen3-asr-1.7b", "silero-vad"]
-                .map(String::from)
-                .to_vec(),
+            models: [
+                DEFAULT_SYNTHESIS_MODEL,
+                DEFAULT_RECOGNITION_MODEL,
+                "silero-vad",
+            ]
+            .map(String::from)
+            .to_vec(),
             device: "auto".into(),
             voices_dir: String::new(),
         }
@@ -521,7 +537,7 @@ impl Config {
 pub fn save_models(
     models: &[String],
     managed: bool,
-    model_dir: &Path,
+    model_dir: Option<&Path>,
     exe: &Path,
     languages: &[String],
 ) -> anyhow::Result<()> {
@@ -535,7 +551,10 @@ pub fn save_models(
         values.push(model.as_str());
     }
     doc["server"]["models"] = toml_edit::value(values);
-    doc["server"]["model_dir"] = toml_edit::value(model_dir.to_string_lossy().as_ref());
+    let model_dir_value = model_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    doc["server"]["model_dir"] = toml_edit::value(model_dir_value);
     doc["server"]["exe"] = toml_edit::value(exe.to_string_lossy().as_ref());
     let current: Config = toml::from_str(&text)?;
     let language = current

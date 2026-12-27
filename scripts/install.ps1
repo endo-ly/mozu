@@ -1,4 +1,4 @@
-# GitHub Releases の exe を取得・検証して Programs\mozu に入れる。
+﻿# GitHub Releases の exe を取得・検証して Programs\mozu に入れる。
 #   powershell -NoProfile -File scripts\install.ps1             # 最新リリースを導入・更新
 #   powershell -NoProfile -File scripts\install.ps1 -FromSource # ソースを検証・ビルドして bin\ に導入
 #   powershell -NoProfile -File scripts\install.ps1 -SkipCheck # 確認を飛ばす
@@ -191,20 +191,43 @@ try {
         finally { [Console]::OutputEncoding = $encoding }
         if (-not $configPath) { throw 'mozu の置き場を確認できません' }
         $hasSpeech = (Test-Path (Join-Path (Split-Path $configPath -Parent) 'speech\bin\speech.exe')) -or (Get-Command speech.exe -ErrorAction SilentlyContinue)
+        $setup = if ($prebuilt) { Join-Path $bin 'scripts/setup-speech.ps1' } else { Join-Path $PSScriptRoot 'setup-speech.ps1' }
         if ($hasSpeech) {
-            Write-Host 'speech.cpp は入っていますが、応答がありません。動かし方は README の「speech.cpp の起動」を見てください' -ForegroundColor Yellow
+            if ($InstallSpeech) {
+                $choice = '1'
+            }
+            elseif ([Console]::IsInputRedirected) {
+                $choice = '3'
+            }
+            else {
+                Write-Host '既存の speech.exe が見つかりましたが、サーバーは起動していません。' -ForegroundColor Yellow
+                Write-Host '  1: 既存の speech.exe を使ってモデルを選び、mozu から自動起動する'
+                Write-Host '  2: mozu 用に最新の speech.cpp を別途導入してモデルを選ぶ'
+                Write-Host '  3: 何もしない（自分で speech serve を起動して使う）'
+                $choice = Read-Host '番号を選んでください [1/2/3]（既定: 3）'
+            }
+            if ($choice -eq '1') {
+                & $setup -UseExisting -EnableManaged -NoRestart -Mozu $mozu
+                $managed = $true
+            }
+            elseif ($choice -eq '2') {
+                & $setup -Force -EnableManaged -NoRestart -Mozu $mozu
+                $managed = $true
+            }
+            else {
+                Write-Host 'speech.cpp は入っていますが、応答がありません。動かし方は README の「speech.cpp の管理モード」を見てください' -ForegroundColor Yellow
+            }
         }
         else {
             $answer = if ($InstallSpeech) { 'y' }
             elseif ([Console]::IsInputRedirected) { 'n' }
             else { Read-Host 'speech.cpp（音声認識・合成のエンジン）を入れ、モデルを選びますか？ [Y/n]' }
             if ($answer -in '', 'y', 'Y') {
-                $setup = if ($prebuilt) { Join-Path $bin 'scripts/setup-speech.ps1' } else { Join-Path $PSScriptRoot 'setup-speech.ps1' }
                 & $setup -EnableManaged -NoRestart -Mozu $mozu
                 $managed = $true
             }
             else {
-                Write-Host '後で入れるときは: powershell -NoProfile -File scripts\setup-speech.ps1 -EnableManaged'
+                Write-Host '後で入れるときは: pwsh scripts\setup-speech.ps1 -EnableManaged'
             }
         }
     }
