@@ -122,6 +122,15 @@ enum Command {
     },
     /// 動かすのに必要なものがそろっているか調べ、足りないものの直し方を示す
     Doctor,
+    /// 最新リリースに更新する
+    Update {
+        /// 確認だけして更新しない
+        #[arg(long)]
+        check: bool,
+        /// 同じバージョンでも入れ直す
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -138,6 +147,7 @@ enum ServerAction {
 }
 
 fn main() -> ExitCode {
+    cleanup_stale_executables();
     let cli = Cli::parse();
     let is_host = matches!(
         cli.command,
@@ -194,6 +204,9 @@ fn run(command: Command) -> anyhow::Result<()> {
                 .context("設定ファイルを開けません")?;
         }
         return Ok(());
+    }
+    if let Command::Update { check, force } = command {
+        return update(check, force);
     }
     // 診断は、設定が壊れていても動く（壊れていること自体を知らせる）
     if matches!(command, Command::Doctor) {
@@ -357,7 +370,69 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Doctor => unreachable!("上で処理済み"),
         Command::Config { .. } => unreachable!("上で処理済み"),
         Command::ConfigureModels { .. } => unreachable!("上で処理済み"),
+        Command::Update { .. } => unreachable!("上で処理済み"),
     }
+    Ok(())
+}
+
+/// 先の自己更新で残った旧 exe を、次に起動したときに片付ける。
+fn cleanup_stale_executables() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (name.starts_with("mozu.exe.old.") || name.starts_with("mozu-tray.exe.old."))
+            && entry.path().is_file()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// リリースに付属する install.ps1 に、ダウンロード・検証・入れ替えを任せる。
+fn update(check: bool, force: bool) -> anyhow::Result<()> {
+    let exe = std::env::current_exe().context("実行ファイルの場所を確認できません")?;
+    let dir = exe
+        .parent()
+        .context("実行ファイルのフォルダを確認できません")?;
+    let script = dir.join("scripts").join("install.ps1");
+    anyhow::ensure!(
+        script.is_file(),
+        "更新用スクリプトが見つかりません: {}\nリリース版の install.ps1 を実行して、付属スクリプトを入れ直してください",
+        script.display()
+    );
+    let mut cmd = std::process::Command::new("pwsh");
+    cmd.arg("-NoProfile")
+        .arg("-File")
+        .arg(&script)
+        .arg("-Dir")
+        .arg(dir);
+    if check {
+        cmd.arg("-CheckUpdate");
+    } else {
+        cmd.arg("-Update");
+    }
+    if force {
+        cmd.arg("-Force");
+    }
+    let status = cmd
+        .status()
+        .context("pwsh を起動できません（PowerShell 7 が必要です）")?;
+    anyhow::ensure!(
+        status.success(),
+        "更新に失敗しました（終了コード {}）",
+        status.code().unwrap_or(1)
+    );
     Ok(())
 }
 

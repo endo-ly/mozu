@@ -58,6 +58,7 @@ try {
     $metadata = ($json -join "`n") | ConvertFrom-Json
     $version = ($metadata.packages | Where-Object name -eq 'mozu-cli').version
     $stage = Join-Path $root 'dist/release'
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     New-Item -ItemType Directory -Force $stage | Out-Null
     $files = @('mozu.exe', 'mozu-tray.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE',
         'THIRD-PARTY-NOTICES.md', 'DEPENDENCIES.txt', 'readings.example.toml', 'vocabulary.example.toml', 'install.ps1', 'setup-speech.ps1')

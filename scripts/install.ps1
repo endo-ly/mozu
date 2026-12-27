@@ -1,12 +1,15 @@
-﻿# GitHub Releases の exe を取得・検証して Programs\mozu に入れる。
-#   powershell -NoProfile -File scripts\install.ps1             # 最新リリースを導入・更新
-#   powershell -NoProfile -File scripts\install.ps1 -FromSource # ソースを検証・ビルドして bin\ に導入
-#   powershell -NoProfile -File scripts\install.ps1 -SkipCheck # 確認を飛ばす
-#   powershell -NoProfile -File scripts\install.ps1 -InstallSpeech # speech.cpp がなければ、尋ねずに入れる
-#   powershell -NoProfile -File scripts\install.ps1 -SkipSpeech    # speech.cpp は入れない（尋ねない）
-#   powershell -NoProfile -File scripts\install.ps1 -Uninstall     # アプリ・PATH・自動起動を削除。設定・辞書・モデルは残す
+# GitHub Releases の exe を取得・検証して Programs\mozu に入れる。
+#   pwsh -NoProfile -File scripts\install.ps1              # 最新リリースを導入・更新
+#   pwsh -NoProfile -File scripts\install.ps1 -Update      # 導入済みを更新（同じ版なら何もしない）
+#   pwsh -NoProfile -File scripts\install.ps1 -CheckUpdate # 最新版があるかだけ確認
+#   pwsh -NoProfile -File scripts\install.ps1 -FromSource  # ソースを検証・ビルドして bin\ に導入
+#   pwsh -NoProfile -File scripts\install.ps1 -SkipCheck   # 確認を飛ばす
+#   pwsh -NoProfile -File scripts\install.ps1 -InstallSpeech # speech.cpp がなければ、尋ねずに入れる
+#   pwsh -NoProfile -File scripts\install.ps1 -SkipSpeech    # speech.cpp は入れない（尋ねない）
+#   pwsh -NoProfile -File scripts\install.ps1 -Uninstall     # アプリ・PATH・自動起動を削除。設定・辞書・モデルは残す
 #Requires -Version 7
 param([switch]$SkipCheck, [switch]$InstallSpeech, [switch]$SkipSpeech, [switch]$NoStart,
+    [switch]$Update, [switch]$CheckUpdate, [switch]$Force,
     [string]$Dir, [switch]$NoPath, [switch]$Uninstall, [switch]$FromSource,
     [string]$Version = 'latest', [string]$ReleaseDir)
 $ErrorActionPreference = 'Stop'
@@ -27,6 +30,7 @@ $bin = [IO.Path]::GetFullPath($Dir)
 if ($bin -eq [IO.Path]::GetPathRoot($bin)) { throw 'ドライブ直下は指定できません' }
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $mozuDownloadState = [pscustomobject]@{ Path = $null }
+$script:UpdateUpToDate = $false
 $assets = [ordered]@{
     'mozu.exe' = 'mozu.exe'; 'mozu-tray.exe' = 'mozu-tray.exe'
     'README.md' = 'README.md'; 'LICENSE-MIT' = 'LICENSE-MIT'; 'LICENSE-APACHE' = 'LICENSE-APACHE'
@@ -35,16 +39,94 @@ $assets = [ordered]@{
     'install.ps1' = 'scripts/install.ps1'; 'setup-speech.ps1' = 'scripts/setup-speech.ps1'
 }
 
+# リリース情報を取得し、要求したタグと一致することを確かめる。
+function Get-MozuRelease([string]$Tag) {
+    $path = if ($Tag -eq 'latest') { 'latest' } else { "tags/$Tag" }
+    $release = Invoke-RestMethod -UseBasicParsing -Headers @{
+        'User-Agent' = 'mozu-install'; 'Accept' = 'application/vnd.github+json'
+    } "https://api.github.com/repos/endo-ly/mozu/releases/$path"
+    if ($release.draft -or ($Tag -ne 'latest' -and $release.tag_name -ne $Tag)) { throw '公開リリースを確認できません' }
+    return $release
+}
+
+function Get-InstalledVersion {
+    $exe = Join-Path $bin 'mozu.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+    $output = & $exe --version 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    [string]$line = $output | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+    if ($line -match '^mozu\s+(\S+)') { return $Matches[1] }
+    return $null
+}
+
+function ConvertTo-VersionParts([string]$Text) {
+    if ($Text -match '^v?(\d+)\.(\d+)\.(\d+)$') {
+        return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+    }
+    return $null
+}
+
+# 左が新しければ正、同じなら 0、右が新しければ負。
+function Compare-VersionText([string]$Left, [string]$Right) {
+    $a = ConvertTo-VersionParts $Left
+    $b = ConvertTo-VersionParts $Right
+    if ($a -and $b) {
+        for ($i = 0; $i -lt 3; $i++) {
+            if ($a[$i] -ne $b[$i]) { return [Math]::Sign($a[$i] - $b[$i]) }
+        }
+        return 0
+    }
+    return [string]::CompareOrdinal($Left.TrimStart('v'), $Right.TrimStart('v'))
+}
+
+function Test-VersionTag {
+    if ($Version -ne 'latest' -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+        throw '-Version は latest または v0.1.0 のようなタグにしてください'
+    }
+}
+
+function Show-UpdateStatus {
+    Test-VersionTag
+    $release = Get-MozuRelease $Version
+    $current = Get-InstalledVersion
+    if (-not $current) {
+        Write-Host "利用できる最新版: $($release.tag_name)（導入済みの mozu を確認できません）"
+        return
+    }
+    $comparison = Compare-VersionText $release.tag_name "v$current"
+    if ($comparison -gt 0) {
+        Write-Host "新しいバージョンがあります: $($release.tag_name)（現在: v$current）"
+    }
+    elseif ($comparison -eq 0) {
+        Write-Host "最新です: $($release.tag_name)"
+    }
+    else {
+        Write-Host "公開されている最新版は $($release.tag_name) です（現在: v$current の方が新しい）"
+    }
+}
+
 # 全ファイルを検証するまで、動いているアプリや導入先には触れない。
 function Get-ReleaseFiles {
-    if ($ReleaseDir) { $source = [IO.Path]::GetFullPath($ReleaseDir) }
+    if ($ReleaseDir) {
+        $source = [IO.Path]::GetFullPath($ReleaseDir)
+        if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "-ReleaseDir が見つかりません: $ReleaseDir" }
+    }
     else {
-        if ($Version -ne 'latest' -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
-            throw '-Version は latest または v0.1.0 のようなタグにしてください'
+        Test-VersionTag
+        $release = Get-MozuRelease $Version
+        if ($Update -and -not $Force) {
+            $current = Get-InstalledVersion
+            if ($current) {
+                $comparison = Compare-VersionText $release.tag_name "v$current"
+                if ($comparison -eq 0 -or ($Version -eq 'latest' -and $comparison -lt 0)) {
+                    if ($comparison -eq 0) { Write-Host "最新です: $($release.tag_name)（現在: v$current）" }
+                    else { Write-Host "公開されている最新版より新しい版です: v$current（最新の公開版: $($release.tag_name)）" }
+                    $script:UpdateUpToDate = $true
+                    return $null
+                }
+            }
         }
-        $path = if ($Version -eq 'latest') { 'latest' } else { "tags/$Version" }
-        $release = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/endo-ly/mozu/releases/$path"
-        if ($release.draft -or ($Version -ne 'latest' -and $release.tag_name -ne $Version)) { throw '公開リリースを確認できません' }
         $source = Join-Path ([IO.Path]::GetTempPath()) "mozu-release-$([guid]::NewGuid().ToString('N'))"
         $mozuDownloadState.Path = $source
         New-Item -ItemType Directory $source | Out-Null
@@ -52,7 +134,10 @@ function Get-ReleaseFiles {
             $releaseAssets = @($release.assets | Where-Object name -CEQ $name)
             if ($releaseAssets.Count -ne 1) { throw "リリースに $name がありません" }
             $uri = [Uri]$releaseAssets[0].browser_download_url
-            if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com') { throw '取得先が GitHub の HTTPS URL ではありません' }
+            if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or
+                -not $uri.AbsolutePath.StartsWith('/endo-ly/mozu/releases/download/', [StringComparison]::Ordinal)) {
+                throw '取得先が mozu の GitHub リリースの HTTPS URL ではありません'
+            }
             Invoke-WebRequest -UseBasicParsing $uri.AbsoluteUri -OutFile (Join-Path $source $name)
         }
         Write-Host "取得しました: $($release.tag_name)"
@@ -78,13 +163,23 @@ function Test-Command([scriptblock]$command) {
     return $LASTEXITCODE -eq 0
 }
 
+# インストール先の mozu-tray.exe が動いているか。ほかの場所の mozu-tray には触らない。
+function Get-ResidentProcess([string]$exe) {
+    $processName = [IO.Path]::GetFileNameWithoutExtension($exe)
+    $target = [IO.Path]::GetFullPath($exe)
+    return @(Get-Process $processName -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq $target) } catch { $false }
+    })
+}
+
 # 動いているものに終了の合図を送り、終わるのを待つ（トレイのアイコンを片付けさせるため）
-function Stop-Resident([string]$name) {
-    $running = Get-Process $name -ErrorAction SilentlyContinue
+function Stop-Resident([string]$exe) {
+    $running = Get-ResidentProcess $exe
     if (-not $running) { return }
-    Write-Host "== 動いている $name を終了します" -ForegroundColor Cyan
+    $processName = [IO.Path]::GetFileNameWithoutExtension($exe)
+    Write-Host "== 動いている $processName を終了します" -ForegroundColor Cyan
     try {
-        $quit = [System.Threading.EventWaitHandle]::OpenExisting("Local\$name-quit")
+        $quit = [System.Threading.EventWaitHandle]::OpenExisting("Local\$processName-quit")
         $null = $quit.Set()
         $quit.Dispose()
     }
@@ -92,9 +187,9 @@ function Stop-Resident([string]$name) {
         # 合図を受け取れないときは、下で強制終了する
     }
     try { $running | Wait-Process -Timeout 10 -ErrorAction Stop } catch { } # すでに終わっていてもよい
-    $left = Get-Process $name -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }
+    $left = @(Get-ResidentProcess $exe | Where-Object { -not $_.HasExited })
     if ($left) {
-        Write-Warning "$name が終了しなかったので強制終了します"
+        Write-Warning "$processName が終了しなかったので強制終了します"
         $left | Stop-Process -Force
         try { $left | Wait-Process -Timeout 5 -ErrorAction Stop } catch { } # すでに終わっていてもよい
     }
@@ -112,23 +207,74 @@ function Stop-SpeechHost([string]$exe) {
     return $hosts.Count -gt 0
 }
 
+# 配布ファイルを置き換える。起動中の exe は改名してから新しいファイルを置き、終了後に片付ける。
+function Install-File([string]$Source, [string]$Destination) {
+    New-Item -ItemType Directory -Force (Split-Path $Destination -Parent) | Out-Null
+    if (-not $Destination.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+        return
+    }
+    $backup = $null
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        $backup = "$Destination.old.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        Move-Item -LiteralPath $Destination -Destination $backup -Force
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    }
+    catch {
+        if ($backup -and (Test-Path -LiteralPath $backup -PathType Leaf)) {
+            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $backup -Destination $Destination -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if ($backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+}
+
+# 起動中だった旧 exe の残骸を片付ける（現在動いているものは消せないので残る）。
+function Remove-StaleBackups {
+    if (-not (Test-Path -LiteralPath $bin -PathType Container)) { return }
+    Get-ChildItem -LiteralPath $bin -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^mozu(?:-tray)?\.exe\.old\.[0-9a-f]{8}$' } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-PathEntry([string]$Entry, [string]$Directory) {
+    if ([string]::IsNullOrWhiteSpace($Entry)) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Entry.Trim().Trim('"')) } catch { return $false }
+    return $full.TrimEnd('\', '/') -ieq $Directory.TrimEnd('\', '/')
+}
+
+function Test-SameFilePath([string]$Entry, [string]$Expected) {
+    if ([string]::IsNullOrWhiteSpace($Entry)) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Entry.Trim().Trim('"')) } catch { return $false }
+    return $full -ieq [IO.Path]::GetFullPath($Expected)
+}
+
 Push-Location $(if ($FromSource) { $root } else { Get-Location })
 try {
+    if ($CheckUpdate) {
+        Show-UpdateStatus
+        return
+    }
     if ($Uninstall) {
         if (-not (Test-Path -LiteralPath (Join-Path $bin 'mozu.exe'))) { throw 'mozu の導入フォルダを確認できません' }
-        Stop-Resident 'mozu-tray'
+        Stop-Resident (Join-Path $bin 'mozu-tray.exe')
         $null = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
         $entry = Get-ItemProperty -LiteralPath $runKey -Name mozu-tray -ErrorAction SilentlyContinue
-        if ($entry -and $entry.'mozu-tray' -eq ('"' + (Join-Path $bin 'mozu-tray.exe') + '"')) {
+        if ($entry -and (Test-SameFilePath ([string]$entry.'mozu-tray') (Join-Path $bin 'mozu-tray.exe'))) {
             Remove-ItemProperty -LiteralPath $runKey -Name mozu-tray
         }
         if (-not $NoPath) {
             $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
-            [Environment]::SetEnvironmentVariable('Path', (($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ne $bin.TrimEnd('\') }) -join ';'), 'User')
+            $kept = @($userPath -split ';' | Where-Object { -not (Test-PathEntry $_ $bin) })
+            [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
         }
         foreach ($exe in 'mozu.exe', 'mozu-tray.exe') {
             Remove-Item -LiteralPath (Join-Path $bin $exe) -ErrorAction SilentlyContinue
         }
+        Remove-StaleBackups
         Write-Host "アプリを削除しました。残った配布文書は $bin から手動で削除できます。設定・辞書・モデル・ログは残しています。"
         return
     }
@@ -146,30 +292,41 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました（終了コード $LASTEXITCODE）" }
     } else {
         $releaseSource = Get-ReleaseFiles
+        if ($script:UpdateUpToDate) { return }
     }
 
-    Stop-Resident 'mozu-tray'
+    $trayWasRunning = @(Get-ResidentProcess (Join-Path $bin 'mozu-tray.exe')).Count -gt 0
+    Stop-Resident (Join-Path $bin 'mozu-tray.exe')
     $speechWasRunning = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
 
     New-Item -ItemType Directory -Force $bin | Out-Null
+    Remove-StaleBackups
     if ($prebuilt) {
         foreach ($name in $assets.Keys) {
-            $destination = Join-Path $bin $assets[$name]
-            New-Item -ItemType Directory -Force (Split-Path $destination -Parent) | Out-Null
-            Copy-Item -LiteralPath (Join-Path $releaseSource $name) -Destination $destination -Force
+            Install-File (Join-Path $releaseSource $name) (Join-Path $bin $assets[$name])
         }
     } else {
-        foreach ($exe in 'mozu-tray.exe', 'mozu.exe') {
-            Copy-Item (Join-Path $root "target\release\$exe") (Join-Path $bin $exe) -Force
+        foreach ($name in $assets.Keys) {
+            if ($name -eq 'DEPENDENCIES.txt') { continue }
+            $source = switch ($name) {
+                'mozu.exe' { Join-Path $root "target\release\$name" }
+                'mozu-tray.exe' { Join-Path $root "target\release\$name" }
+                'install.ps1' { Join-Path $PSScriptRoot $name }
+                'setup-speech.ps1' { Join-Path $PSScriptRoot $name }
+                default { Join-Path $root $name }
+            }
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "配布するファイルがありません: $source" }
+            Install-File $source (Join-Path $bin $assets[$name])
         }
     }
     # mozu コマンドをどこからでも使えるよう、bin\ をユーザーの PATH に足す
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not $NoPath -and ($userPath -split ';') -notcontains $bin) {
+    if (-not $NoPath -and -not @($userPath -split ';' | Where-Object { Test-PathEntry $_ $bin }).Count) {
         [Environment]::SetEnvironmentVariable('Path', (([string]$userPath).TrimEnd(';') + ";$bin").TrimStart(';'), 'User')
         Write-Host "PATH に $bin を足しました（新しく開いたターミナルから mozu が使えます）"
     }
-    if (Get-ItemProperty -LiteralPath $runKey -Name mozu-tray -ErrorAction SilentlyContinue) {
+    $autostart = Get-ItemProperty -LiteralPath $runKey -Name mozu-tray -ErrorAction SilentlyContinue
+    if ($autostart -and (Test-SameFilePath ([string]$autostart.'mozu-tray') (Join-Path $bin 'mozu-tray.exe'))) {
         Set-ItemProperty -LiteralPath $runKey -Name mozu-tray -Value ('"' + (Join-Path $bin 'mozu-tray.exe') + '"')
     }
 
@@ -179,9 +336,9 @@ try {
         if (-not (Test-Command { & $mozu server start })) { Write-Warning 'speech.cpp を起動できません。mozu doctor で確かめてください' }
     }
 
-    # speech.cpp が動いておらず、入ってもいなければ、入れるか尋ねる
+    # speech.cpp が動いておらず、入ってもいなければ、入れるか尋ねる（更新時は尋ねない）
     $managed = $false
-    if (-not $SkipSpeech -and -not (Test-Command { & $mozu health } )) {
+    if (-not $Update -and -not $SkipSpeech -and -not (Test-Command { & $mozu health } )) {
         # 置き場は mozu に聞く。mozu の出力は UTF-8
         $encoding = [Console]::OutputEncoding
         try {
@@ -227,15 +384,17 @@ try {
                 $managed = $true
             }
             else {
-                Write-Host '後で入れるときは: pwsh scripts\setup-speech.ps1 -EnableManaged'
+                Write-Host "後で入れるときは: pwsh `"$setup`" -EnableManaged"
             }
         }
     }
-    Write-Host "導入しました: $bin"
+    Write-Host "$(if ($Update) { '更新しました' } else { '導入しました' }): $bin"
 
-    if ($NoStart) { return }
+    $startTray = -not $NoStart -and (-not $Update -or $trayWasRunning)
+    if (-not $startTray) { return }
     Start-Process (Join-Path $bin 'mozu-tray.exe') -WorkingDirectory $bin -WindowStyle Hidden
     Write-Host "起動しました: $(Join-Path $bin 'mozu-tray.exe')" -ForegroundColor Green
+    if ($Update) { return }
 
     # mozu-tray が speech.cpp を起動するときは、応答するまで待ってから診断する
     if ($managed) {

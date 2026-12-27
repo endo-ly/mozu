@@ -54,6 +54,8 @@ pwsh "$env:LOCALAPPDATA\Programs\mozu\scripts\setup-speech.ps1" -EnableManaged
 | --- | --- |
 | `-EnableManaged` | `speech.cpp` の起動・停止を mozu に任せる（省略時は外部で起動しておく前提） |
 | `-UseExisting` | 導入済みの `speech.exe` を使い、モデル選択と設定保存だけ行う |
+| `-Models <name,...>` | 取得するモデルを対話なしで指定する |
+| `-NoModels` | モデル本体は取得せず、選んだ設定だけ保存する |
 | `-Version <tag>` | 導入する `speech.cpp` のバージョンを指定する（既定は `latest`） |
 | `-Force` | 既存の `speech.cpp` を再インストールする |
 
@@ -174,6 +176,7 @@ terms = [
 | `mozu health` | `speech.cpp` への接続を確認する |
 | `mozu server start \| stop \| restart` | `speech.cpp` を起動・停止・再起動する（`managed = true` のとき） |
 | `mozu doctor` | 動作環境と設定を診断する |
+| `mozu update` | 最新リリースに更新する（`--check` で確認のみ、`--force` で入れ直し） |
 | `mozu config` / `mozu config --path` | 設定ファイルを開く／パスを表示する |
 
 文字起こし結果や `--show` の結果は標準出力、ログは標準エラーに出力されるため、リダイレクトやパイプと組み合わせられます。
@@ -223,7 +226,8 @@ pwsh -NoProfile -File scripts\install.ps1 -FromSource
 
 ## 更新とアンインストール
 
-- **更新**: インストール時と同じワンライナーを再実行します（`config.toml` や各種辞書は上書きされません）。
+- **更新**: `mozu update` を実行します。確認だけなら `mozu update --check`、同じバージョンも入れ直すなら `mozu update --force`。
+- **speech.cpp の更新**: `pwsh "$env:LOCALAPPDATA\Programs\mozu\scripts\setup-speech.ps1" -EnableManaged -Force` を実行し、エンジンを入れ直します。
 - **アンインストール**: 導入先の `scripts\install.ps1 -Uninstall` を実行します。バイナリ、`PATH`、ログオン時起動の登録が削除されます。設定・辞書・モデル・ログも不要な場合は `%APPDATA%\mozu`（または `MOZU_HOME`）を手動で削除してください。導入先を変更していた場合は同じ `-Dir` を指定します。
 
 ## ライセンス

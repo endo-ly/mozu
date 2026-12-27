@@ -1,8 +1,9 @@
-﻿# speech.cpp（音声認識・合成のエンジン）を mozu 用に入れる。
-#   powershell -NoProfile -File scripts\setup-speech.ps1                  # 本体（Windows 用 Vulkan 版）を入れ、モデルを選ぶ
-#   powershell -NoProfile -File scripts\setup-speech.ps1 -EnableManaged   # 入れたあと、設定の [server] managed を true にする
-#   powershell -NoProfile -File scripts\setup-speech.ps1 -UseExisting     # すでに導入済みの speech.exe を使ってモデルだけ選ぶ
-#   powershell -NoProfile -File scripts\setup-speech.ps1 -NoModels        # 本体だけ（モデルは初めて使うときに取得される）
+# speech.cpp（音声認識・合成のエンジン）を mozu 用に入れる。
+#   pwsh -NoProfile -File scripts\setup-speech.ps1                  # 本体（Windows 用 Vulkan 版）を入れ、モデルを選ぶ
+#   pwsh -NoProfile -File scripts\setup-speech.ps1 -EnableManaged   # 入れたあと、設定の [server] managed を true にする
+#   pwsh -NoProfile -File scripts\setup-speech.ps1 -UseExisting     # すでに導入済みの speech.exe を使ってモデルだけ選ぶ
+#   pwsh -NoProfile -File scripts\setup-speech.ps1 -NoModels        # モデル本体は取得せず、選んだ設定だけ保存（初めて使うときに取得される）
+#   pwsh -NoProfile -File scripts\setup-speech.ps1 -Models "cohere-transcribe-2.0,silero-vad" # モデルを対話なしで指定
 #
 # 入れる場所は %APPDATA%\mozu\speech（bin\ と models\）。リポジトリに data\ があれば data\speech（場所は mozu が決める）。ほかの場所に入っている speech.cpp には触らない。
 #Requires -Version 7
@@ -78,7 +79,7 @@ function Select-SpeechModels($Catalog, [string[]]$Requested) {
         do {
             $answer = Read-Host '番号を選んでください'
             $number = -1
-            $valid = [int]::TryParse($answer, [ref]$number) -and $number -ge 0 -and $number -le $choices.Count
+            $valid = [int]::TryParse($answer.Trim(), [ref]$number) -and $number -ge 0 -and $number -le $choices.Count
         } until ($valid)
         if ($number -gt 0) { $selected += $choices[$number - 1].Name }
     }
@@ -125,9 +126,15 @@ elseif ((Test-Path $exe) -and -not $Force) {
     Write-Host "== speech.cpp は入っています: $($versionText | Select-Object -First 1)（入れ直すときは -Force）" -ForegroundColor Cyan
 }
 else {
+    if ($Version -ne 'latest' -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+        throw '-Version は latest または v0.1.0 のようなタグにしてください'
+    }
     $releasePath = if ($Version -eq 'latest') { 'latest' } else { "tags/$Version" }
     Write-Host "== speech.cpp $Version を調べます" -ForegroundColor Cyan
-    $release = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/releases/$releasePath" -Headers @{ 'User-Agent' = 'mozu-setup' }
+    $release = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/releases/$releasePath" -Headers @{
+        'User-Agent' = 'mozu-setup'; 'Accept' = 'application/vnd.github+json'
+    }
+    if ($Version -ne 'latest' -and $release.tag_name -ne $Version) { throw '公開リリースを確認できません' }
     $zip = $release.assets | Where-Object { $_.name -like 'speech-*-windows-x64-vulkan.zip' } | Select-Object -First 1
     $sums = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
     if (-not $zip -or -not $sums) { throw "$($release.tag_name) に Windows 用の配布物が見つかりません" }
@@ -160,8 +167,20 @@ else {
         if ($resolvedBin -ne (Join-Path $resolvedDir 'bin')) { throw '導入先の bin を確認できません' }
         # 動いている speech.exe は置き換えられない（mozu が起動したものでなければ、何もしない）
         if (Test-Path $bin) { try { & $Mozu server stop *> $null; $engineStopped = $LASTEXITCODE -eq 0 } catch { } }
-        if (Test-Path $bin) { Remove-Item -LiteralPath $resolvedBin -Recurse -Force }
-        Move-Item $extracted $bin
+        $binBackup = $null
+        if (Test-Path -LiteralPath $resolvedBin) {
+            $binBackup = Join-Path $resolvedDir "bin.old-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            Move-Item -LiteralPath $resolvedBin -Destination $binBackup -Force
+        }
+        try {
+            Move-Item -LiteralPath $extracted -Destination $bin
+        }
+        catch {
+            if (Test-Path -LiteralPath $resolvedBin) { Remove-Item -LiteralPath $resolvedBin -Recurse -Force -ErrorAction SilentlyContinue }
+            if ($binBackup -and (Test-Path -LiteralPath $binBackup)) { Move-Item -LiteralPath $binBackup -Destination $resolvedBin -Force -ErrorAction SilentlyContinue }
+            throw
+        }
+        if ($binBackup) { Remove-Item -LiteralPath $binBackup -Recurse -Force -ErrorAction SilentlyContinue }
         $replaced = $true
         Write-Host "入れました: $exe ($($release.tag_name))" -ForegroundColor Green
     }
@@ -191,8 +210,12 @@ try {
     Write-Host ('モデルの合計: {0:F2} GB / 未取得: {1:F2} GB' -f ($total / 1e9), ($download / 1e9))
     Write-Host 'モデルの利用条件: https://github.com/nyosegawa/speech.cpp/blob/main/README.md#license'
     if (-not $NoModels) {
-        & $exe pull @selection | Out-Null
+        Write-Host '== モデルを取得します（少し時間がかかります）' -ForegroundColor Cyan
+        & $exe pull @selection
         if ($LASTEXITCODE -ne 0) { throw 'モデルの取得に失敗しました。設定は更新していません' }
+    }
+    else {
+        Write-Host '== モデルの取得は飛ばします（初めて使うときに取得されます）'
     }
     if (-not (Test-Path -LiteralPath $Mozu)) { throw "設定の保存に mozu.exe が必要です: $Mozu" }
     $configureArgs = @('configure-models', '--exe', [IO.Path]::GetFullPath($exe))
@@ -226,11 +249,17 @@ if (-not $NoRestart) {
     if (-not $tray -or -not (Test-Path -LiteralPath $tray)) { throw '設定は保存しましたが、mozu-tray.exe が見つからないため起動できません' }
     if ($running.Count) {
         Write-Host '== 設定を反映するため mozu-tray を再起動します' -ForegroundColor Cyan
-        $quit = [System.Threading.EventWaitHandle]::OpenExisting('Local\mozu-tray-quit')
-        try { $null = $quit.Set() } finally { $quit.Dispose() }
+        try {
+            $quit = [System.Threading.EventWaitHandle]::OpenExisting('Local\mozu-tray-quit')
+            try { $null = $quit.Set() } finally { $quit.Dispose() }
+        }
+        catch [System.Threading.WaitHandleCannotBeOpenedException] { }
         try { $running | Wait-Process -Timeout 15 -ErrorAction Stop } catch { } # すでに終わっていてもよい
-        if (@($running | Where-Object { -not $_.HasExited }).Count) {
-            throw '設定は保存しましたが、mozu-tray の終了を待ちきれませんでした。処理の終了後にトレイを起動し直してください'
+        $left = @($running | Where-Object { -not $_.HasExited })
+        if ($left.Count) {
+            Write-Warning 'mozu-tray が終了しなかったため強制終了します'
+            $left | Stop-Process -Force -ErrorAction SilentlyContinue
+            try { $left | Wait-Process -Timeout 5 -ErrorAction Stop } catch { }
         }
     }
     Start-Process -FilePath $tray -WorkingDirectory (Split-Path $tray -Parent) -WindowStyle Hidden
