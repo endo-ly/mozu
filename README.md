@@ -1,164 +1,232 @@
 # mozu
 
-mozu は、Windows で音声入力と読み上げを日常的に使うための常駐アプリです。キーボードから手を離さずに文章を入力し、画面の文を耳で確かめられます。
+**mozu** は、[speech.cpp](https://github.com/nyosegawa/speech.cpp) を使って Windows 上で音声入力とテキスト読み上げをローカル完結で行う常駐アプリ（`mozu-tray`）および CLI ツール（`mozu`）です。
 
-`Ctrl+Win` を押したまま話すと、話した内容がその場の入力欄に文字として入ります。文を選択して `Ctrl+Win+Alt` を押すと、選んだ部分を声で読み上げます。チャット、エディタ、ブラウザなど、どのアプリでもそのまま使えます。
+`Ctrl+Win` を押しながら話すとカーソル位置へ文字を入力し、テキストを選択して `Ctrl+Win+Alt` を押すとその場で読み上げます。チャット、エディタ、ブラウザなど、普段使っているどのアプリからでも同じ操作で使えます。
 
-音声認識と音声合成は [speech.cpp](https://github.com/nyosegawa/speech.cpp) が担当します。音声は PC の外に出ず、録音も保存しません。読み上げ用の辞書を育てれば、英単語や専門用語の読みを自分好みにできます。
+## 主な特徴
 
-既定では、音声と文字は次のように手元の speech.cpp を通ります。
+- **どこでも使えるホットキー**: `Ctrl+Win` でプッシュ・トゥ・トーク音声入力、`Ctrl+Win+Alt` で選択テキストの読み上げ／停止。
+- **完全ローカル・プライバシー重視**: 音声認識・音声合成ともにローカルの `speech.cpp` で処理します。録音ファイルや認識・読み上げテキストは既定では保存しません。
+- **快適なストリーミング読み上げ**: 長い文章も最初の文が合成できた時点で再生を開始します。Markdown 記号・URL・コードブロックは自動で除外し、英単語は辞書（`readings.toml`）でカタカナ化して読み上げます。
+- **音声入力の後処理と自動学習（任意）**: 辞書による即時置換と、OpenAI 互換 LLM（`llama-server` / LM Studio など）による誤認識・固有名詞の校正に対応。貼り付け直後の手直しを自動検出して辞書を育てることもできます。
+- **オンデマンド起動と VRAM 自動解放**: `speech.cpp` の管理を mozu に任せると、利用時に自動起動し、既定 30 分の未使用で自動停止して VRAM を解放します。
+- **スクリプト連携できる CLI**: 読み上げ・WAV 書き出し・ファイル文字起こし・マイク入力などを `mozu` コマンドから呼び出せます。
 
 ```text
-音声入力  マイク → mozu-tray → speech.cpp → 前面のアプリ
-読み上げ  選択した文 → mozu-tray → speech.cpp → スピーカー
-コマンド  mozu（読み上げ・文字起こし） → speech.cpp
+音声入力  マイク → mozu-tray → speech.cpp (→ 辞書 / LLM 校正) → アクティブなアプリ
+読み上げ  選択テキスト → mozu-tray (Markdown 整形・辞書変換) → speech.cpp → スピーカー
+CLI       mozu（say / transcribe / listen / postprocess） → speech.cpp
 ```
+
+## 動作要件
+
+- Windows 10 / 11 (x64)
+- PowerShell 7 (`pwsh`)
+- [speech.cpp](https://github.com/nyosegawa/speech.cpp)（付属スクリプトで導入可能）
+- FFmpeg（WAV 以外の音声ファイルを文字起こしする場合のみ。例: `winget install Gyan.FFmpeg`）
 
 ## インストール
 
-Windows 10 / 11 の x64 版と PowerShell 7 が必要です。PowerShell 7 で、次の一行を実行します。
+PowerShell 7 で以下を実行します。
 
 ```powershell
 irm https://github.com/endo-ly/mozu/releases/latest/download/install.ps1 | iex
 ```
 
-最新リリースを取得・検証して `%LOCALAPPDATA%\Programs\mozu` に入れ、PATH に追加して mozu-tray を起動します。speech.cpp がなければ、続けて導入とモデル選択に進めます。`mozu` コマンドは、新しく開いたターミナルから使えます。
+最新リリースのバイナリを取得・SHA256 検証して `%LOCALAPPDATA%\Programs\mozu` へ配置し、ユーザー `PATH` に追加したうえで `mozu-tray` を起動します。`speech.cpp` が未導入の場合は、そのままエンジン導入とモデル選択へ進めます。
 
-### speech.cpp とモデル
+`mozu` コマンドは、新しく開いたターミナルから利用できます。
 
-speech.cpp が Windows サービスなどですでに動いている場合は、それを使います。既定の接続先は `http://127.0.0.1:8012` で、`mozu config` で変更できます。
+### speech.cpp とモデルのセットアップ
 
-後から導入したりモデルを選び直したりする場合は、次を実行します。導入先を変えた場合は、そのフォルダの `scripts\setup-speech.ps1` を使ってください。
+すでに Windows サービスなどで `speech.cpp` を動かしている場合は、既定の接続先（`http://127.0.0.1:8012`）にそのまま接続します。接続先は `mozu config` で変更できます。
+
+後から `speech.cpp` を導入したりモデルを選び直したりする場合は、付属スクリプトを実行します。
 
 ```powershell
 pwsh "$env:LOCALAPPDATA\Programs\mozu\scripts\setup-speech.ps1" -EnableManaged
 ```
 
-speech.cpp は `%APPDATA%\mozu\speech` に入ります。モデルは音声認識・音声合成・発話検出からそれぞれ対話で選び、使わないものは「0: 使わない」にできます。終わると mozu-tray が起動し直し、設定が反映されます。元の設定は `config.toml.bak` に残ります。
+`speech.cpp`（Windows x64 Vulkan 版）は `%APPDATA%\mozu\speech` に配置されます。音声認識・音声合成・発話検出の各モデルは対話形式で選択でき、使わない機能は `0: 使わない` を選べます。変更前の設定は `config.toml.bak` にバックアップされます。
 
-| オプション | 内容 |
-|---|---|
-| `-EnableManaged` | speech.cpp の起動と停止を mozu に任せる。付けない場合は自分で動かしておく |
-| `-Version` | speech.cpp のバージョンを指定する（`latest` で最新） |
-| `-Force` | speech.cpp を入れ直す |
+| オプション | 説明 |
+| --- | --- |
+| `-EnableManaged` | `speech.cpp` の起動・停止を mozu に任せる（省略時は外部で起動しておく前提） |
+| `-Version <tag>` | 導入する `speech.cpp` のバージョンを指定する（`latest` で最新版） |
+| `-Force` | 既存の `speech.cpp` を再インストールする |
 
-### 最初の確認
+### 動作確認
 
-`mozu doctor` を実行すると、speech.cpp、モデル、マイク、スピーカー、FFmpeg の状態を確認できます。トレイの状態が「speech.cpp 接続中」になってから実行すると確実です。常に使う場合は、トレイの鳥のアイコンを右クリックし、「ログオン時に起動」を有効にします。
+`mozu doctor` で設定、`speech.cpp`、モデル、入出力デバイス、FFmpeg の状態を一括チェックできます。
 
-WAV 以外の音声を文字起こしする場合だけ、FFmpeg を PATH に入れてください（`winget install Gyan.FFmpeg`）。
+```powershell
+mozu doctor
+```
+
+常駐させたい場合は、タスクトレイのアイコンを右クリックして **「ログオン時に起動」** を有効にしてください。
 
 ## 使い方
 
-mozu-tray が動いている間は、どのアプリでも同じホットキーが使えます。
+### ホットキー（`mozu-tray`）
 
 | ホットキー | 動作 |
-|---|---|
-| `Ctrl+Win` を押している間 | 話した内容を録音し、離すと入力欄に文字を入れる |
-| `Ctrl+Win+Alt` | 選択した文を読み上げる。読み上げ中にもう一度押すと止まる |
+| --- | --- |
+| `Ctrl+Win`（長押し） | 押している間だけ録音し、離すと認識結果をカーソル位置へ貼り付ける |
+| `Ctrl+Win+Alt` | 選択中のテキストを読み上げる（読み上げ中にもう一度押すと停止） |
 
-文字は、話し始めたときの入力欄に入ります。長い文章の読み上げは、最初の文ができたところから順に鳴ります。文を選択せずに読み上げようとすると、エラー音が鳴ります。
+- 音声入力の結果は、話し始めた時点でアクティブだった入力欄に貼り付けられます。
+- 選択テキストがない状態で読み上げを実行するとエラー音が鳴ります。
+- Windows の権限仕様により、管理者権限で実行中のアプリには文字の貼り付けや選択テキストの取得を行えません。
 
-管理者として動いているアプリには、Windows の仕組み上、文字を送ることも選択中の文を取ることもできません。
+### タスクトレイ
 
-### トレイ
+トレイの鳥アイコンと右下のバッジで現在の状態を確認できます。
 
-鳥のアイコンの右下の丸で、今の状態が分かります。タスクトレイに隠れている場合は、「^」を開くと見つかります。
+| アイコン表示 | 状態 |
+| --- | --- |
+| バッジなし | 待機中 |
+| 赤丸 | 録音中 |
+| 黄丸 | 認識中 |
+| 青丸 | 読み上げ中 |
+| 灰色のアイコン | `speech.cpp` 未接続（停止中・スリープ中を含む） |
 
-| 表示 | 状態 |
-|---|---|
-| 丸なし | 待機中 |
-| 赤 | 録音中 |
-| 黄 | 認識中 |
-| 青 | 読み上げ中 |
-| 灰色の鳥（待機中） | speech.cpp に接続していない（停止中や未使用の停止を含む） |
+右クリックメニューから以下の操作を行えます。
 
-右クリックのメニューから、次の操作ができます。
-
-| メニュー | 内容 |
-|---|---|
-| 状態 | 今の状態と speech.cpp の接続 |
-| speech.cpp を止める／起動する | 起動を mozu に任せている場合だけ |
-| ログオン時に起動 | Windows へのログオン時に mozu-tray を起動する |
+| メニュー | 説明 |
+| --- | --- |
+| 状態表示 | 現在の動作状態と `speech.cpp` の接続状態 |
+| speech.cpp を止める／起動する | `[server] managed = true` の場合のみ表示 |
+| ログオン時に起動 | Windows ログオン時の自動起動を切り替え |
 | 設定ファイルを開く | `config.toml` をメモ帳で開く |
 | 読み方の辞書を開く | `readings.toml` をメモ帳で開く |
-| ログのフォルダを開く | `logs\` を開く |
-| 終了 | mozu-tray を終了する（speech.cpp は止めない） |
+| 音声入力の辞書を開く | `vocabulary.toml` をメモ帳で開く |
+| ログのフォルダを開く | `logs\` をエクスプローラーで開く |
+| 終了 | `mozu-tray` を終了する（`speech.cpp` は停止しない） |
 
-## 読み上げの文章
+## 読み上げのカスタマイズ
 
-読み上げる前に、原文を声にしやすい形へ整えます。Markdown の見出しや箇条書きの記号、URL、コードブロックは読みません。段落の切れ目には間が入ります。
+### テキスト整形と読み方辞書（`readings.toml`）
 
-英単語は、Irodori-TTS が英語の読みを苦手とするため、辞書 `readings.toml` を使ってカタカナに直します。辞書にない語は英語のまま読み、`mozu say --show` で確認できます。GPU のような短い大文字の語は、辞書になくても 1 文字ずつ読みます。
+読み上げ前にテキストを音声合成向けへ整形します。Markdown の見出し・箇条書き・引用記号・強調記号・URL・コードブロックは自動で除外し、改行は文の区切りとして残します。
 
-辞書は `英単語 = "カタカナ"` の形で書きます。大文字と小文字は区別せず、複数語の見出しはダブルクォートで囲みます。変更は次の読み上げから反映されます。
+また、Irodori-TTS は英単語の読みが崩れやすいため、`readings.toml` を使って英単語をカタカナに変換してから合成します。GPU のような短い大文字略語は辞書になくても 1 文字ずつ読みます。
 
 ```toml
 zebra = "ゼブラ"
 "pull request" = "プルリクエスト"
 ```
 
-初回は [readings.example.toml](readings.example.toml) の内容が入ります。
+- 大文字・小文字は区別しません。複数語の見出しはダブルクォートで囲みます。
+- 辞書は読み上げのたびに再読み込みされるため、保存後すぐに反映されます（初回は [readings.example.toml](readings.example.toml) から生成されます）。
+- 変換結果や辞書未登録の英単語は `mozu say --show "テキスト"` で事前に確認できます。
 
-## コマンド
+### 声の追加と話し方の指定
 
-トレイと同じ設定と speech.cpp を使います。起動を mozu に任せている場合は、speech.cpp が止まっていれば自動で起動するので、トレイを動かしておく必要はありません。
+- **声の追加**: `voices\` フォルダに参照音声（`.wav`）または声ファイル（`.voice.gguf`）を置き、`mozu server restart` を実行します（`managed = true` の場合）。拡張子を除いたファイル名が声の名前になり、`config.toml` の `speech.voice` や `mozu say --voice` で指定できます。
+- **話し方の調整**: `config.toml` の `speech.instructions`（例: `"落ち着いた自然な話し方"`）や CLI の `--instructions` / `--add-instructions` で話し方を指定できます。Irodori-TTS v5 は `speed > 1.0` にすると語尾が切れやすいため、話速の調整にも `instructions` の利用を推奨しています。
+
+## 音声入力の後処理と自動学習
+
+`config.toml` の `[dictation.postprocess]` で `enabled = true` にすると、音声認識の直後に 2 段階の後処理を行えます（既定は無効）。
+
+1. **決定的置換（`vocabulary.toml` の `[replace]`）**: 決まった誤認識を LLM なしで即座に置換します。
+2. **LLM 校正（OpenAI 互換 API）**: ローカルの `llama-server` や LM Studio などの `/v1/chat/completions` へ送り、`vocabulary.toml` の `terms` をヒントに同音異義語や固有名詞を補正します。
+
+LLM 校正は **Fail-Open** 設計です。サーバー未起動・タイムアウト・出力の極端な膨張や欠落が起きた場合は、音声入力を止めずに元のテキスト（辞書置換後）をそのまま採用します。`url = ""` にすると LLM を呼ばず `[replace]` だけを使えます。
+
+```toml
+# vocabulary.toml の例（初回は vocabulary.example.toml から生成）
+terms = [
+  "mozu",
+  "speech.cpp",
+  "VRAM",
+]
+
+[replace]
+"ブイラム" = "VRAM"
+```
+
+### 手直しからの自動学習（`auto_learn`）
+
+`[dictation.postprocess]` が有効かつ `auto_learn = true`（既定）のとき、`mozu-tray` は貼り付け直後の入力欄を Windows UI Automation で短時間見守り、ユーザーが手で直した誤認識の差分を `corrections.jsonl` に記録します。
+
+- 同じ修正が 2 回以上記録されると、安全な語だけを `learned.toml` へ自動で昇格させます。
+- 手書きの `vocabulary.toml` が常に `learned.toml` より優先されます。
+- UI Automation 非対応のアプリや取得失敗時は何もせず終了します。
+
+## CLI リファレンス
+
+`mozu` コマンドは `mozu-tray` と同じ設定と `speech.cpp` を共有します。`managed = true` の場合は必要に応じて `speech.cpp` を自動起動するため、`mozu-tray` が起動していなくても単体で使えます。
 
 | コマンド | 用途 |
-|---|---|
-| `mozu say "文章"` | 文章を読み上げる（`--voice` / `--speed` で声と速さを変える） |
-| `mozu say -o out.wav "文章"` | 音声を WAV に保存する |
-| `Get-Content memo.md \| mozu say` | ファイルを読み上げる |
-| `mozu say --show "文章"` | 読み方と辞書にない語を表示する |
-| `mozu transcribe 音声ファイル` | 音声を文字にする（WAV 以外は FFmpeg で変換する） |
-| `mozu listen` | マイクで聞き、無音が続いたら文字を出力する |
-| `mozu voices` | 使える声を確認する |
-| `mozu devices` | 入出力デバイスを確認する |
-| `mozu health` | speech.cpp に接続できるか確認する |
-| `mozu server start` / `stop` / `restart` | speech.cpp を起動する・止める・起動し直す（起動を mozu に任せている場合） |
-| `mozu doctor` | 必要なものと設定を診断する |
-| `mozu config` | 設定ファイルを開く |
+| --- | --- |
+| `mozu say "文章"` | 文章を読み上げる（`--voice` / `--speed` / `--seed` / `--instructions` / `--add-instructions`） |
+| `mozu say -o out.wav "文章"` | 合成結果を WAV ファイルに保存する |
+| `Get-Content memo.md \| mozu say` | 標準入力から読み上げる |
+| `mozu say --show "文章"` | 合成せずに整形結果と辞書未登録の英単語を表示する |
+| `mozu transcribe <file>` | 音声ファイルを文字起こしする（`--language` / `--prompt` / `--no-postprocess`） |
+| `mozu listen` | マイクで録音し、無音が続いたら文字起こしして出力する（`--silence-ms` / `--max-secs` / `--no-postprocess`） |
+| `mozu postprocess "文章"` | テキストに対して後処理（辞書置換・LLM 校正）を試す |
+| `mozu voices` | 利用可能な声の一覧を表示する |
+| `mozu devices` | 入力・出力オーディオデバイスの一覧を表示する |
+| `mozu health` | `speech.cpp` への接続を確認する |
+| `mozu server start \| stop \| restart` | `speech.cpp` を起動・停止・再起動する（`managed = true` のとき） |
+| `mozu doctor` | 動作環境と設定を診断する |
+| `mozu config` / `mozu config --path` | 設定ファイルを開く／パスを表示する |
 
-文字起こしの結果は標準出力に出るので、`mozu transcribe 録音.m4a > 文字起こし.txt` のようにファイルに保存できます。
+文字起こし結果や `--show` の結果は標準出力、ログは標準エラーに出力されるため、リダイレクトやパイプと組み合わせられます。
+
+```powershell
+mozu transcribe recording.m4a > transcript.txt
+```
+
+## speech.cpp の管理モード
+
+| モード | 設定 | 動作 |
+| --- | --- | --- |
+| 外部管理（既定） | `managed = false` | ユーザーが起動済みの `speech.cpp` へ接続する。応答がなければエラーを返す |
+| 自動管理 | `managed = true` | `mozu-tray` の起動時や各コマンドの実行時に未起動なら起動する |
+
+`managed = true` の場合、`speech.cpp` は専用の管理プロセス（`mozu server run`）が保持するため、`mozu-tray` を終了してもサーバーは止まりません。
+
+- **アイドル自動停止**: 既定で 30 分（`idle_timeout_secs = 1800`）使われないと自動停止し、次の利用時に再開します。`0` を指定すると自動停止しません。
+- **手動停止**: VRAM を空けたいときはトレイメニューまたは `mozu server stop` で停止できます。手動停止中は自動起動せず、メニューの「speech.cpp を起動する」または `mozu server start` で再開します。
 
 ## 設定とデータ
 
-設定とデータは `%APPDATA%\mozu` にあります。
+設定や辞書などのデータは、既定では `%APPDATA%\mozu` に保存されます。
 
 | パス | 内容 |
-|---|---|
-| `config.toml` | 声、速さ、入出力デバイス、認識言語、speech.cpp の接続など。項目の説明はファイル内にある |
-| `readings.toml` | 読み方の辞書 |
-| `voices\` | 声のファイル。起動を mozu に任せている場合に読み込む |
-| `speech\` | セットアップで入れた speech.cpp とモデル |
-| `logs\` | mozu と speech.cpp のログ |
-| `dictation-last.wav` | 直前の録音を残す設定にしたときだけできるファイル |
+| --- | --- |
+| `config.toml` | 声・話速・デバイス・認識言語・サーバー・後処理などの設定（各項目にコメントあり） |
+| `readings.toml` | 読み上げ用の英単語カタカナ辞書 |
+| `vocabulary.toml` | 音声入力の後処理辞書（`terms` と `[replace]`） |
+| `learned.toml` | 手直し履歴から自動生成される学習辞書 |
+| `corrections.jsonl` | 手直し差分の記録（1 行 1 JSON） |
+| `voices\` | 追加の声ファイル（`.wav` / `.voice.gguf`） |
+| `speech\` | `setup-speech.ps1` で導入した `speech.cpp` とモデル |
+| `logs\` | `mozu-tray`・管理プロセス・`speech.cpp` のログ |
+| `dictation-last.wav` | `keep_last_wav = true` のときだけ残る直前の録音 |
 
-設定の変更は、mozu-tray を起動し直すと反映されます。`[server]` の項目は `mozu server restart` で反映されます。認識した文字や読み上げた文は、既定ではログに残しません。
+- `config.toml` の変更は `mozu-tray` の再起動で反映されます（`[server]` 配下は `mozu server restart` も必要）。
+- データの保存先は、環境変数 `MOZU_HOME`（絶対パス）で上書きできます。また、ソースからビルドした実行ファイルの隣に `data\` フォルダがある場合はそちらを優先します。現在のパスは `mozu config --path` で確認できます。
 
-声を足すときは、`voices\` に参照音声（`.wav`）か声のファイル（`.voice.gguf`）を置いて `mozu server restart` を実行し、設定ファイルの声の名前を変えます。声の名前は、拡張子を除いたファイル名です。
+## ソースからのビルド
 
-リポジトリからビルドして使う場合は、リポジトリの直下に `data\` フォルダを作ると、`%APPDATA%\mozu` の代わりに使われます。ほかの場所にしたいときは、環境変数 `MOZU_HOME` に絶対パスを設定します。既存のファイルは自動では移りません。今の置き場は `mozu config --path` で確認できます。
+Rust ツールチェーン（`rust-toolchain.toml` に記載のバージョン）と PowerShell 7 があれば、リポジトリ直下から検証・ビルド・`bin\` への導入まで一括で行えます。
 
-## speech.cpp の起動
+```powershell
+pwsh -NoProfile -File scripts\install.ps1 -FromSource
+```
 
-| 動かし方 | 動き |
-|---|---|
-| 自分で動かす（既定） | Windows サービスなどで先に起動しておき、mozu はそこへ接続する。応答がなければエラーになる |
-| mozu に任せる | mozu-tray の起動時と、使うときに応答がなければ、mozu が起動する |
+## 更新とアンインストール
 
-mozu に任せた場合、speech.cpp は裏で動く管理用の mozu プロセスが受け持ち、トレイを終了しても止まりません。30 分使わないと止め、次に使ったときに再開します。待ち時間は設定ファイルで変えられ、0 にすると止まりません。
-
-VRAM を空けたいときは、トレイのメニューか `mozu server stop` で止めます。この場合は使っても自動では起動せず、メニューの「speech.cpp を起動する」か `mozu server start` で再開します。
-
-## 更新と削除
-
-更新は、インストールと同じ一行を実行します。
-
-削除は、導入先の `scripts\install.ps1` に `-Uninstall` を付けて実行します。アプリ、PATH、自動起動の登録が消えます。設定・辞書・モデル・ログも消す場合は、`%APPDATA%\mozu`（置き場を変えた場合はそのフォルダ）を削除してください。導入先を変えた場合は、導入時と同じ `-Dir` を指定します。
+- **更新**: インストール時と同じワンライナーを再実行します（`config.toml` や各種辞書は上書きされません）。
+- **アンインストール**: 導入先の `scripts\install.ps1 -Uninstall` を実行します。バイナリ、`PATH`、ログオン時起動の登録が削除されます。設定・辞書・モデル・ログも不要な場合は `%APPDATA%\mozu`（または `MOZU_HOME`）を手動で削除してください。導入先を変更していた場合は同じ `-Dir` を指定します。
 
 ## ライセンス
 
-mozu は [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のどちらかを選んで使えます。
+mozu は [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のデュアルライセンスです。
 
-speech.cpp とモデルの利用条件は mozu とは異なります。[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) と、選んだモデルのモデルカードを確認してください。声を複製して使うときは、本人の同意を得てください。
+`speech.cpp` および各モデルの利用条件は mozu とは異なります。[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) と利用するモデルのモデルカードを確認してください。音声クローン機能を使用する場合は、話者本人の同意を得てください。
