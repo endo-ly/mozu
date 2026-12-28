@@ -1,9 +1,9 @@
-//! speech.cpp の管理役（`mozu server run`）。画面のないプロセスとして動き、どのアプリにも属さない。
+//! エンジンの管理役（`mozu server run`）。エンジンごとに 1 つ、画面のないプロセスとして動き、どのアプリにも属さない。
 //!
-//! 設定されたポート（既定 `127.0.0.1:8012`）で HTTP ゲートウェイを常駐させ、裏の `speech.exe` を
-//! 管理する。未使用が続いたら `speech.exe` だけを止めて VRAM を解放し、管理役とゲートウェイは
+//! 設定されたポート（既定 `127.0.0.1:8012`）で HTTP ゲートウェイを常駐させ、裏のエンジンを
+//! 管理する。未使用が続いたらエンジンだけを止めて VRAM を解放し、管理役とゲートウェイは
 //! 待機を続ける。次にローカルアプリ（`UsageSession`）または HTTP リクエストが来たら、自動で
-//! `speech.exe` を起動して応答する。手動停止の印（`paused`）が付いたときだけ管理役ごと終了する。
+//! エンジンを起動して応答する。手動停止の印（`paused`）が付いたときだけ管理役ごと終了する。
 
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use crate::{IdleTimer, Managed, Spec, UsageSession, host_port};
 const QUICK_DEATH: Duration = Duration::from_secs(60);
 /// 起動に失敗したときの、次の起動までの待ち時間。使い切ったらあきらめて、理由を残して終わる。
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
-/// 手動停止の印と、speech.cpp の終了・起床要求を確かめる間隔。
+/// 手動停止の印と、エンジンの終了・起床要求を確かめる間隔。
 const POLL: Duration = Duration::from_millis(100);
 /// 利用中の印を確かめる間隔。
 const INSPECT_INTERVAL: Duration = Duration::from_secs(1);
@@ -32,12 +32,13 @@ pub fn run(
     healthy: impl Fn() -> bool,
     idle_timeout: Duration,
 ) -> anyhow::Result<()> {
+    let name = session.engine().name();
     let Some(_lock) = session.acquire_host()? else {
-        tracing::info!("管理役はすでに動いています");
+        tracing::info!("{name} の管理役はすでに動いています");
         return Ok(());
     };
     if healthy() {
-        tracing::info!("ほかで起動した speech.cpp が応答しているので、起動しません");
+        tracing::info!("ほかで起動した {name} が応答しているので、起動しません");
         return Ok(());
     }
     session.clear_failure();
@@ -46,7 +47,7 @@ pub fn run(
         let (host, port) = host_port(listen_url)?;
         let listener = TcpListener::bind((host.as_str(), port))
             .with_context(|| format!("{host}:{port} で待ち受けを開始できません"))?;
-        tracing::info!("ゲートウェイを待ち受け開始しました ({host}:{port})");
+        tracing::info!("{name} のゲートウェイを待ち受け開始しました ({host}:{port})");
 
         let state = SharedState::new(WorkerPhase::Starting);
         let gateway_handle = gateway::spawn(listener, state.clone(), session.clone());
@@ -82,12 +83,13 @@ fn supervise(
     idle_timeout: Duration,
     retry_delays: &[Duration],
 ) -> anyhow::Result<()> {
+    let name = session.engine().name();
     let mut want_worker = true;
     let mut failures = 0;
 
     loop {
         if session.paused() {
-            tracing::info!("手動で止められました");
+            tracing::info!("{name} は手動で止められました");
             return Ok(());
         }
 
@@ -96,11 +98,11 @@ fn supervise(
             let mut next_inspect = Instant::now();
             loop {
                 if session.paused() {
-                    tracing::info!("手動で止められました");
+                    tracing::info!("{name} は手動で止められました");
                     return Ok(());
                 }
                 if state.take_wake_request() {
-                    tracing::info!("HTTP リクエストを受けて speech.cpp を再起動します");
+                    tracing::info!("HTTP リクエストを受けて {name} を再起動します");
                     want_worker = true;
                     break;
                 }
@@ -108,7 +110,7 @@ fn supervise(
                     next_inspect = Instant::now() + INSPECT_INTERVAL;
                     match session.inspect(|active, completed| active || completed) {
                         Ok(true) => {
-                            tracing::info!("利用開始を受けて speech.cpp を再起動します");
+                            tracing::info!("利用開始を受けて {name} を再起動します");
                             want_worker = true;
                             break;
                         }
@@ -122,8 +124,8 @@ fn supervise(
         }
 
         let backend_port = gateway::pick_free_port().context("内部ポートを確保できません")?;
-        // 設定や speech.exe の場所の問題は、待っても直らないのでここで終わる
-        let spec = spec()?.with_port(backend_port);
+        // 設定や exe の場所の問題は、待っても直らないのでここで終わる
+        let spec = spec()?.for_backend(backend_port);
         state.set_phase(WorkerPhase::Starting);
         let mut managed = Some(Managed::start(&spec)?);
         let started = Instant::now();
@@ -134,7 +136,7 @@ fn supervise(
         let mut slept = false;
         let status = loop {
             if session.paused() {
-                tracing::info!("手動で止められました");
+                tracing::info!("{name} は手動で止められました");
                 return Ok(());
             }
             if let Some(status) = managed.as_mut().and_then(Managed::exited) {
@@ -143,7 +145,7 @@ fn supervise(
             if !ready && backend_ready(backend_port) {
                 ready = true;
                 state.set_phase(WorkerPhase::Running { port: backend_port });
-                tracing::info!("speech.cpp が応答可能になりました (内部ポート {backend_port})");
+                tracing::info!("{name} が応答可能になりました (内部ポート {backend_port})");
             }
             if Instant::now() >= next_inspect {
                 next_inspect = Instant::now() + INSPECT_INTERVAL;
@@ -158,7 +160,7 @@ fn supervise(
                 }
                 if managed.is_none() {
                     tracing::info!(
-                        "未使用が {} 秒続いたので speech.cpp をオフロードしました（ゲートウェイは待機を続けます）",
+                        "未使用が {} 秒続いたので {name} をオフロードしました（ゲートウェイは待機を続けます）",
                         idle_timeout.as_secs()
                     );
                     slept = true;
@@ -177,14 +179,14 @@ fn supervise(
 
         let status = status.expect("slept でなければ終了ステータスがある");
         state.set_phase(WorkerPhase::Starting);
-        tracing::warn!("speech.cpp が終了しました ({status})");
+        tracing::warn!("{name} が終了しました ({status})");
         if started.elapsed() >= QUICK_DEATH {
             failures = 0;
             continue;
         }
         let Some(delay) = retry_delays.get(failures) else {
             bail!(
-                "speech.cpp がすぐに終了します ({status})。{} を確かめてください",
+                "{name} がすぐに終了します ({status})。{} を確かめてください",
                 spec.log.display()
             );
         };
@@ -204,13 +206,15 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+    use crate::Engine;
 
     /// 本物の speech.cpp の代わりに使うコマンド。
     fn spec(exe: &str, args: &[&str]) -> Spec {
         Spec {
+            engine: Engine::Speech,
             exe: PathBuf::from(exe),
             args: args.iter().map(Into::into).collect(),
-            model_dir: None,
+            envs: Vec::new(),
             log: PathBuf::from("NUL"),
         }
     }

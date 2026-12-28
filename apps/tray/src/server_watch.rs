@@ -1,14 +1,13 @@
-//! speech.cpp の見張り。状態を定期的に確かめて、トレイのアイコンに反映する。
+//! エンジン（speech.cpp と LLM サーバー）の見張り。状態を定期的に確かめて、トレイのアイコンに反映する。
 //!
-//! speech.cpp を持つのは `mozu-server` の管理役で、トレイは利用者の 1 つ。
-//! `[server] managed = true` のときは、トレイの起動時に管理役を起動し（ログオン時の自動起動）、
-//! メニューからの停止・起動を管理役に伝える。トレイが終わっても speech.cpp は止めない。
+//! エンジンを持つのは `mozu-server` の管理役で、トレイは利用者の 1 つ。
+//! `managed = true` のときは、トレイの起動時に管理役を起動し（ログオン時の自動起動）、
+//! メニューからの停止・起動を管理役に伝える。トレイが終わってもエンジンは止めない。
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mozu_server::UsageSession;
-use speechcpp_client::Client;
+use mozu_server::{Engine, UsageSession};
 
 use crate::tray::ServerState;
 use crate::ui::UiHandle;
@@ -18,23 +17,38 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// managed のとき、管理役の状態を確かめる間隔。
 const POLL: Duration = Duration::from_secs(1);
 
-/// トレイのメニューからの、speech.cpp の停止・起動の合図。
+/// トレイのメニューからの、エンジンの停止・起動の合図。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     Stop,
     Start,
 }
 
-/// 見張りのスレッドを起動する。`session` は managed のときだけある。
-/// `always_on` は、未使用でも止めない設定（`idle_timeout_secs = 0`）か。
-pub fn spawn(
-    client: Client,
-    ui: UiHandle,
-    session: Option<UsageSession>,
-    always_on: bool,
-    control: mpsc::Receiver<Control>,
-) {
+/// 見張る相手。
+pub struct Target {
+    pub engine: Engine,
+    /// 接続先（ログ用）。
+    pub address: String,
+    /// 今つながるかを確かめる。待機中のエンジンを起こしてはいけない。
+    pub probe: Box<dyn Fn() -> anyhow::Result<()> + Send>,
+    /// managed のときだけある。
+    pub session: Option<UsageSession>,
+    /// 未使用でも止めない設定（`idle_timeout_secs = 0`）か。
+    pub always_on: bool,
+}
+
+/// エンジン 1 つ分の見張りのスレッドを起動し、停止・起動の合図の送り先を返す。
+pub fn spawn(target: Target, ui: UiHandle) -> mpsc::Sender<Control> {
+    let (control_tx, control) = mpsc::channel();
     std::thread::spawn(move || {
+        let Target {
+            engine,
+            address,
+            probe,
+            session,
+            always_on,
+        } = target;
+        let name = engine.name();
         if let Some(session) = &session {
             launch(session);
         }
@@ -48,7 +62,7 @@ pub fn spawn(
             if last != Some(ServerState::Up) || host == Some(false) || Instant::now() >= next_health
             {
                 next_health = Instant::now() + HEALTH_INTERVAL;
-                let health = client.health();
+                let health = probe();
                 let failure = session.as_ref().and_then(UsageSession::failure);
                 let state = match (&health, &session) {
                     (Ok(()), _) => ServerState::Up,
@@ -59,17 +73,17 @@ pub fn spawn(
                 if last != Some(state) {
                     match &health {
                         Ok(()) => {
-                            tracing::info!("speech.cpp に接続しました ({})", client.base_url());
+                            tracing::info!("{name} に接続しました ({address})");
                         }
-                        Err(e) => tracing::info!("speech.cpp: {state:?} ({e})"),
+                        Err(e) => tracing::info!("{name}: {state:?} ({e:#})"),
                     }
                     last = Some(state);
-                    ui.server(state);
+                    ui.server(engine, state);
                 }
                 match failure {
                     Some(reason) if !notified => {
-                        tracing::error!("speech.cpp を起動できません: {reason}");
-                        ui.notify();
+                        tracing::error!("{name} を起動できません: {reason}");
+                        ui.notify(engine);
                         notified = true;
                     }
                     None => notified = false,
@@ -103,7 +117,7 @@ pub fn spawn(
                 }
                 if signal == Control::Start {
                     if session.host_running() {
-                        // 管理役がオフロード待機中なら利用開始の印で裏の speech.cpp を起こす
+                        // 管理役がオフロード待機中なら利用開始の印で裏のエンジンを起こす
                         let _ = session.begin();
                     } else {
                         launch(session);
@@ -113,6 +127,7 @@ pub fn spawn(
             next_health = Instant::now();
         }
     });
+    control_tx
 }
 
 fn launch(session: &UsageSession) {

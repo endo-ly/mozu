@@ -24,7 +24,7 @@ $repo = 'nyosegawa/speech.cpp'
 $engineStopped = $false
 $completed = $false
 # 途中で失敗・中断したとき、手動停止の印を残さない
-function Restore-Engine { if ($engineStopped) { try { & $Mozu server start *> $null } catch { } } }
+function Restore-Engine { if ($engineStopped) { try { & $Mozu server start speech *> $null } catch { } } }
 # speech.cpp のカタログを選択肢にする。量子化形式や認識モデルは固定しない。
 function Get-SpeechCatalog([string]$Exe) {
     $json = & $Exe models --json
@@ -166,7 +166,7 @@ else {
         $resolvedBin = [IO.Path]::GetFullPath($bin)
         if ($resolvedBin -ne (Join-Path $resolvedDir 'bin')) { throw '導入先の bin を確認できません' }
         # 動いている speech.exe は置き換えられない（mozu が起動したものでなければ、何もしない）
-        if (Test-Path $bin) { try { & $Mozu server stop *> $null; $engineStopped = $LASTEXITCODE -eq 0 } catch { } }
+        if (Test-Path $bin) { try { & $Mozu server stop speech *> $null; $engineStopped = $LASTEXITCODE -eq 0 } catch { } }
         $binBackup = $null
         if (Test-Path -LiteralPath $resolvedBin) {
             $binBackup = Join-Path $resolvedDir "bin.old-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
@@ -239,7 +239,7 @@ finally {
 
 # 動いている speech.cpp に新しい本体とモデルを反映する（起動を mozu に任せているときだけ成功する）
 if ($engineStopped -or -not $NoRestart) {
-    try { & $Mozu server restart *> $null } catch { }
+    try { & $Mozu server restart speech *> $null } catch { }
 }
 
 # 設定を保存できた場合だけ反映する。インストーラー経由では、呼び出し元が最後に起動する。

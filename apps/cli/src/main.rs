@@ -9,9 +9,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use mozu_audio::{Player, Recorder};
 use mozu_config::Config;
+use mozu_server::{Engine, ManagedEngine, UsageGuard};
 use mozu_speak::{SpeakOptions, Speaker};
 use mozu_transcribe::{PostprocessOptions, Postprocessor, Vocabulary};
 use speechcpp_client::{Client, TranscribeOptions};
@@ -115,7 +116,7 @@ enum Command {
     Devices,
     /// speech.cpp が動いているか確かめる
     Health,
-    /// speech.cpp を起動する・止める（[server] managed のとき）
+    /// エンジン（speech.cpp と LLM サーバー）を起動する・止める（managed のとき）
     Server {
         #[command(subcommand)]
         action: ServerAction,
@@ -136,14 +137,43 @@ enum Command {
 #[derive(Clone, Copy, Subcommand)]
 enum ServerAction {
     /// 起動し、使えるようになるまで待つ
-    Start,
+    Start {
+        /// 省略すると、mozu が管理するすべて
+        engine: Option<EngineName>,
+    },
     /// 止めて VRAM を空ける。start するまで、使っても起動しない
-    Stop,
+    Stop {
+        /// 省略すると、mozu が管理するすべて
+        engine: Option<EngineName>,
+    },
     /// 起動し直す（声やモデルを変えたとき）
-    Restart,
-    /// speech.cpp の管理役になる。各アプリが裏で起動する
+    Restart {
+        /// 省略すると、mozu が管理するすべて
+        engine: Option<EngineName>,
+    },
+    /// エンジンの管理役になる。各アプリが裏で起動する
     #[command(hide = true)]
-    Run,
+    Run {
+        #[arg(default_value = "speech")]
+        engine: EngineName,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EngineName {
+    /// 音声認識・音声合成（speech.cpp）
+    Speech,
+    /// 音声入力の後処理の LLM（llama-server）
+    Llm,
+}
+
+impl From<EngineName> for Engine {
+    fn from(name: EngineName) -> Self {
+        match name {
+            EngineName::Speech => Self::Speech,
+            EngineName::Llm => Self::Llm,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -152,7 +182,7 @@ fn main() -> ExitCode {
     let is_host = matches!(
         cli.command,
         Command::Server {
-            action: ServerAction::Run
+            action: ServerAction::Run { .. }
         }
     );
     let default_filter = if cli.verbose || is_host {
@@ -236,12 +266,33 @@ fn run(command: Command) -> anyhow::Result<()> {
             | Command::Listen { .. }
             | Command::Voices
     );
-    let usage = (config.server.managed && uses_engine)
-        .then(|| mozu_server::UsageSession::new(client.base_url(), config.request_timeout()))
+    let speech = if uses_engine {
+        ManagedEngine::from_config(Engine::Speech, &config)?
+    } else {
+        None
+    };
+    let _speech_guard = speech
+        .as_ref()
+        .map(|engine| engine.session().begin())
         .transpose()?;
-    let _usage_guard = usage.as_ref().map(|usage| usage.begin()).transpose()?;
-    if let Some(usage) = &usage {
-        usage.wait_ready(&AtomicBool::new(false), || client.health().is_ok())?;
+    // LLM は、文字起こしの間に準備が終わるよう先に起こしておく
+    let uses_llm = matches!(
+        &command,
+        Command::Transcribe {
+            no_postprocess: false,
+            ..
+        } | Command::Listen {
+            no_postprocess: false,
+            ..
+        } | Command::Postprocess { .. }
+    );
+    let llm = if uses_llm {
+        wake_llm(&config)
+    } else {
+        Ok(None)
+    };
+    if let Some(engine) = &speech {
+        engine.wait_ready(&AtomicBool::new(false))?;
     }
 
     match command {
@@ -305,7 +356,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             let wav = read_as_wav(&file)?;
             let options = transcribe_options(&config, language, prompt);
             let raw = client.transcribe(&wav, &options)?;
-            let out = apply_postprocess(&config, raw.trim(), no_postprocess);
+            let out = apply_postprocess(&config, raw.trim(), no_postprocess, &llm);
             println!("{out}");
         }
         Command::Listen {
@@ -324,13 +375,13 @@ fn run(command: Command) -> anyhow::Result<()> {
             let wav = listen(&config, Duration::from_millis(silence_ms), max_secs)?;
             let options = transcribe_options(&config, None, None);
             let raw = client.transcribe(&wav, &options)?;
-            let out = apply_postprocess(&config, raw.trim(), no_postprocess);
+            let out = apply_postprocess(&config, raw.trim(), no_postprocess, &llm);
             println!("{out}");
         }
         Command::Postprocess { text } => {
             let text = text_or_stdin(&text)?;
             let vocab = load_merged_vocabulary()?;
-            let pp = Postprocessor::new(postprocess_options(&config.dictation.postprocess)?);
+            let pp = postprocessor(&config, &llm)?;
             let res = pp.process_force(text.trim(), &vocab);
             tracing::info!(
                 "後処理しました ({} ms, 辞書: {}, LLM: {})",
@@ -366,7 +417,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             client.health()?;
             println!("OK ({})", client.base_url());
         }
-        Command::Server { action } => server(&config, &client, action)?,
+        Command::Server { action } => server(&config, action)?,
         Command::Doctor => unreachable!("上で処理済み"),
         Command::Config { .. } => unreachable!("上で処理済み"),
         Command::ConfigureModels { .. } => unreachable!("上で処理済み"),
@@ -436,51 +487,84 @@ fn update(check: bool, force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn server(config: &Config, client: &Client, action: ServerAction) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        config.server.managed,
-        "speech.cpp の起動を mozu に任せていません（[server] managed = false）"
-    );
-    let session = mozu_server::UsageSession::new(client.base_url(), config.request_timeout())?;
+fn server(config: &Config, action: ServerAction) -> anyhow::Result<()> {
     match action {
-        ServerAction::Start => start_server(&session, client),
-        ServerAction::Stop => stop_server(&session, client),
-        ServerAction::Restart => {
-            stop_server(&session, client)?;
-            start_server(&session, client)
-        }
-        ServerAction::Run => mozu_server::host::run(
-            &session,
-            client.base_url(),
-            || mozu_server::Spec::new(&config.server, client.base_url()),
-            || client.health().is_ok(),
-            Duration::from_secs(config.server.idle_timeout_secs),
-        ),
+        ServerAction::Start { engine } => for_each_engine(config, engine, start_engine),
+        ServerAction::Stop { engine } => for_each_engine(config, engine, stop_engine),
+        ServerAction::Restart { engine } => for_each_engine(config, engine, |engine| {
+            stop_engine(engine)?;
+            start_engine(engine)
+        }),
+        ServerAction::Run { engine } => managed_engine(config, engine.into())?.run_host(config),
     }
 }
 
-fn start_server(session: &mozu_server::UsageSession, client: &Client) -> anyhow::Result<()> {
-    session.set_paused(false)?;
-    let _guard = session.begin()?;
-    session.wait_ready(&AtomicBool::new(false), || client.health().is_ok())?;
-    println!("起動しました ({})", client.base_url());
+fn managed_engine(config: &Config, engine: Engine) -> anyhow::Result<ManagedEngine> {
+    ManagedEngine::from_config(engine, config)?.with_context(|| {
+        let setting = match engine {
+            Engine::Speech => "[server] managed",
+            Engine::Llm => {
+                "[dictation.postprocess] enabled と [dictation.postprocess.server] managed"
+            }
+        };
+        format!(
+            "{} の起動を mozu に任せていません（設定の {setting} を true にしてください）",
+            engine.name()
+        )
+    })
+}
+
+/// 指定したエンジン（省略時は管理しているすべて）に行う。1 つが失敗しても、残りは続ける。
+fn for_each_engine(
+    config: &Config,
+    engine: Option<EngineName>,
+    action: impl Fn(&ManagedEngine) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let engines = match engine {
+        Some(engine) => vec![managed_engine(config, engine.into())?],
+        None => ManagedEngine::all(config)?,
+    };
+    anyhow::ensure!(
+        !engines.is_empty(),
+        "エンジンの起動を mozu に任せていません（[server] managed = false）"
+    );
+    let errors: Vec<_> = engines
+        .iter()
+        .filter_map(|engine| action(engine).err())
+        .map(|e| format!("{e:#}"))
+        .collect();
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join(" / "));
     Ok(())
 }
 
-fn stop_server(session: &mozu_server::UsageSession, client: &Client) -> anyhow::Result<()> {
+fn start_engine(engine: &ManagedEngine) -> anyhow::Result<()> {
+    let session = engine.session();
+    session.set_paused(false)?;
+    let _guard = session.begin()?;
+    engine.wait_ready(&AtomicBool::new(false))?;
+    println!(
+        "{} を起動しました ({})",
+        engine.engine().name(),
+        engine.base_url()
+    );
+    Ok(())
+}
+
+fn stop_engine(engine: &ManagedEngine) -> anyhow::Result<()> {
     const LIMIT: Duration = Duration::from_secs(30);
+    let (name, session) = (engine.engine().name(), engine.session());
     anyhow::ensure!(
-        session.host_running() || client.health().is_err(),
-        "応答している speech.cpp は、mozu が起動したものではありません ({})",
-        client.base_url()
+        session.host_running() || !engine.healthy(),
+        "応答している {name} は、mozu が起動したものではありません ({})",
+        engine.base_url()
     );
     session.set_paused(true)?;
     let started = Instant::now();
     while session.host_running() {
-        anyhow::ensure!(started.elapsed() < LIMIT, "speech.cpp が止まりません");
+        anyhow::ensure!(started.elapsed() < LIMIT, "{name} が止まりません");
         std::thread::sleep(Duration::from_millis(100));
     }
-    println!("止めました");
+    println!("{name} を止めました");
     Ok(())
 }
 
@@ -550,6 +634,34 @@ fn postprocess_options(cfg: &mozu_config::PostprocessConfig) -> anyhow::Result<P
     })
 }
 
+/// 使っている間の、管理している LLM サーバー。管理していなければ `Ok(None)`。
+type LlmUse = anyhow::Result<Option<(ManagedEngine, UsageGuard)>>;
+
+/// 管理している LLM サーバーに利用中の印を付け、起動を始める。使えるようになるのは待たない。
+fn wake_llm(config: &Config) -> LlmUse {
+    let Some(engine) = ManagedEngine::from_config(Engine::Llm, config)? else {
+        return Ok(None);
+    };
+    let guard = engine.session().begin()?;
+    engine.session().launch()?;
+    Ok(Some((engine, guard)))
+}
+
+/// 後処理器を用意する。管理している LLM サーバーは使えるまで待ち、だめなら辞書置換だけにする。
+fn postprocessor(config: &Config, llm: &LlmUse) -> anyhow::Result<Postprocessor> {
+    let postprocessor = Postprocessor::new(postprocess_options(&config.dictation.postprocess)?);
+    let error = match llm {
+        Ok(None) => return Ok(postprocessor),
+        Ok(Some((engine, _guard))) => match engine.wait_ready(&AtomicBool::new(false)) {
+            Ok(_) => return Ok(postprocessor),
+            Err(e) => format!("{e:#}"),
+        },
+        Err(e) => format!("{e:#}"),
+    };
+    tracing::warn!("LLM 校正なしで続けます: {error}");
+    Ok(postprocessor.without_llm())
+}
+
 fn load_merged_vocabulary() -> anyhow::Result<Vocabulary> {
     let user = mozu_transcribe::parse_vocabulary(&mozu_config::vocabulary_text()?)?;
     match mozu_config::learned_vocabulary_text()? {
@@ -564,7 +676,7 @@ fn load_merged_vocabulary() -> anyhow::Result<Vocabulary> {
     }
 }
 
-fn apply_postprocess(config: &Config, text: &str, disabled_by_flag: bool) -> String {
+fn apply_postprocess(config: &Config, text: &str, disabled_by_flag: bool, llm: &LlmUse) -> String {
     if disabled_by_flag || !config.dictation.postprocess.enabled || text.is_empty() {
         return text.to_owned();
     }
@@ -575,14 +687,13 @@ fn apply_postprocess(config: &Config, text: &str, disabled_by_flag: bool) -> Str
             Vocabulary::default()
         }
     };
-    let opts = match postprocess_options(&config.dictation.postprocess) {
-        Ok(opts) => opts,
+    let pp = match postprocessor(config, llm) {
+        Ok(pp) => pp,
         Err(e) => {
             tracing::warn!("後処理の設定が不正なため元の結果を使います: {e:#}");
             return text.to_owned();
         }
     };
-    let pp = Postprocessor::new(opts);
     let res = pp.process(text, &vocab);
     if res.llm_used || res.replaced {
         tracing::info!(

@@ -1,32 +1,32 @@
 //! オンデマンド起動ゲートウェイ。
 //!
 //! 管理役（`mozu server run`）が設定ポート（例: `127.0.0.1:8012`）を保持し続け、
-//! アイドル時は裏の `speech.exe` だけを終了させて VRAM を解放する。
-//! `GET /health` では `speech.exe` を起こさず状態を返し、実処理リクエストが来たときだけ
-//! `speech.exe` を自動起動して透過的に転送する。
+//! アイドル時は裏のエンジン（`speech.exe` など）だけを終了させて VRAM を解放する。
+//! `GET /health` ではエンジンを起こさず状態を返し、実処理リクエストが来たときだけ
+//! エンジンを自動起動して透過的に転送する。
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::UsageSession;
+use crate::{UsageSession, host_port};
 
 /// HTTP リクエストヘッダーの読み込み上限。
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// ゲートウェイが `speech.exe` の起動を待つ上限。
+/// ゲートウェイがエンジンの起動を待つ上限。
 const WAKE_TIMEOUT: Duration = Duration::from_secs(120);
 /// ヘッダー読み込みのタイムアウト。
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 裏の `speech.exe` の状態。
+/// 裏のエンジンの状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerPhase {
     /// オフロード中（VRAM 解放済み・HTTP 受付のみ待機）。
     Sleeping,
-    /// `speech.exe` を起動して応答待ち中。
+    /// エンジンを起動して応答待ち中。
     Starting,
-    /// `speech.exe` が稼働中で応答可能。
+    /// エンジンが稼働中で応答可能。
     Running { port: u16 },
     /// 起動に失敗した。
     Failed(String),
@@ -79,8 +79,8 @@ impl SharedState {
         std::mem::take(&mut guard.wake_requested)
     }
 
-    /// 裏の `speech.exe` が稼働中になるまで待つ。スリープ中なら起動を要求する。
-    fn ensure_running(&self, timeout: Duration) -> Result<u16, String> {
+    /// 裏のエンジンが稼働中になるまで待つ。スリープ中なら起動を要求する。
+    fn ensure_running(&self, name: &str, timeout: Duration) -> Result<u16, String> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -92,10 +92,10 @@ impl SharedState {
                 }
                 WorkerPhase::Starting => {}
                 WorkerPhase::Failed(reason) => return Err(reason.clone()),
-                WorkerPhase::Stopped => return Err("speech.cpp は停止中です".into()),
+                WorkerPhase::Stopped => return Err(format!("{name} は停止中です")),
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err("speech.cpp の起動を待ちきれませんでした".into());
+                return Err(format!("{name} の起動を待ちきれませんでした"));
             };
             let (next, _) = self
                 .inner
@@ -139,10 +139,11 @@ pub(crate) fn spawn(
 
 /// 内部ポートの `/health` が 200 を返すか軽く確かめる。
 pub(crate) fn probe_backend_health(port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(500),
-    ) else {
+    probe_health(SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+fn probe_health(address: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -159,6 +160,15 @@ pub(crate) fn probe_backend_health(port: u16) -> bool {
     };
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+/// 接続先（自分の PC）のエンジンが使える状態か。待機中・起動中は `false`。
+pub(crate) fn healthy(base_url: &str) -> bool {
+    host_port(base_url).is_ok_and(|address| {
+        address
+            .to_socket_addrs()
+            .is_ok_and(|mut addresses| addresses.any(probe_health))
+    })
 }
 
 /// 空いているローカルポートを 1 つ確保して返す。
@@ -189,8 +199,9 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
         return;
     };
 
+    let name = session.engine().name();
     let head_only = method == "HEAD";
-    // `/health` では裏の speech.exe を起こさない（トレイの定期監視でオフロードを妨げないため）
+    // `/health` では裏のエンジンを起こさない（トレイの定期監視でオフロードを妨げないため）
     if matches!(method, "GET" | "HEAD") && (target == "/health" || target.starts_with("/health?")) {
         match state.phase() {
             WorkerPhase::Running { port } => {
@@ -203,7 +214,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
                         503,
                         "Service Unavailable",
                         Some("starting"),
-                        "speech.cpp に接続できません",
+                        &format!("{name} に接続できません"),
                         head_only,
                     );
                 }
@@ -214,7 +225,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
                     503,
                     "Service Unavailable",
                     Some("sleeping"),
-                    "speech.cpp は待機中（オフロード中）です",
+                    &format!("{name} は待機中（オフロード中）です"),
                     head_only,
                 );
             }
@@ -224,7 +235,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
                     503,
                     "Service Unavailable",
                     Some("starting"),
-                    "speech.cpp を起動しています",
+                    &format!("{name} を起動しています"),
                     head_only,
                 );
             }
@@ -244,7 +255,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
                     503,
                     "Service Unavailable",
                     Some("stopped"),
-                    "speech.cpp は停止中です",
+                    &format!("{name} は停止中です"),
                     head_only,
                 );
             }
@@ -252,7 +263,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
         return;
     }
 
-    // 実処理リクエスト：利用中ガードを取得し、スリープ中なら裏の speech.exe を起動して待つ
+    // 実処理リクエスト：利用中ガードを取得し、スリープ中なら裏のエンジンを起動して待つ
     let _guard = match session.begin() {
         Ok(guard) => guard,
         Err(e) => {
@@ -268,7 +279,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
         }
     };
 
-    let port = match state.ensure_running(WAKE_TIMEOUT) {
+    let port = match state.ensure_running(name, WAKE_TIMEOUT) {
         Ok(port) => port,
         Err(reason) => {
             let _ = send_simple_response(
@@ -289,7 +300,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
             502,
             "Bad Gateway",
             None,
-            "speech.cpp に接続できません",
+            &format!("{name} に接続できません"),
             head_only,
         );
         return;
@@ -301,7 +312,7 @@ fn handle_client(mut client: TcpStream, state: &SharedState, session: &UsageSess
 
 fn connect_backend(port: u16) -> io::Result<TcpStream> {
     let stream = TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        &SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_secs(5),
     )?;
     let _ = stream.set_nodelay(true);

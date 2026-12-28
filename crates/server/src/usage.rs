@@ -15,6 +15,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PWSTR};
 
+use crate::Engine;
+
 /// ほかのプロセスが排他的に開いている（ERROR_SHARING_VIOLATION）。
 const SHARING_VIOLATION: i32 = 32;
 /// 管理役を起動し直してみる間隔。
@@ -22,6 +24,7 @@ const LAUNCH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct UsageSession {
+    engine: Engine,
     directory: PathBuf,
     mutex: HSTRING,
     ready_timeout: Duration,
@@ -37,7 +40,7 @@ pub(crate) struct HostLock {
 }
 
 impl UsageSession {
-    pub fn new(base_url: &str, ready_timeout: Duration) -> anyhow::Result<Self> {
+    pub fn new(engine: Engine, base_url: &str, ready_timeout: Duration) -> anyhow::Result<Self> {
         let root = mozu_config::data_dir()?.join("usage");
         // プロセス間で同じ名前になる固定のハッシュ。認証や秘密情報には使わない。
         let key = format!("{}:{base_url}", root.display())
@@ -48,19 +51,37 @@ impl UsageSession {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
         Self::at(
+            engine,
             root.join(format!("{key:x}")),
             HSTRING::from(format!("Local\\mozu-use-{key:x}")),
             ready_timeout,
         )
     }
 
-    fn at(directory: PathBuf, mutex: HSTRING, ready_timeout: Duration) -> anyhow::Result<Self> {
+    fn at(
+        engine: Engine,
+        directory: PathBuf,
+        mutex: HSTRING,
+        ready_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&directory)?;
         Ok(Self {
+            engine,
             directory,
             mutex,
             ready_timeout,
         })
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn paused_message(&self) -> String {
+        format!(
+            "{} は手動停止中です。トレイか `mozu server start` で起動してください",
+            self.engine.name()
+        )
     }
 
     fn lock(&self) -> anyhow::Result<Lock> {
@@ -70,17 +91,17 @@ impl UsageSession {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            bail!("speech.cpp の利用状態を確認できません（ロック待ち）");
+            bail!(
+                "{} の利用状態を確認できません（ロック待ち）",
+                self.engine.name()
+            );
         }
         Ok(Lock(handle))
     }
 
     pub fn begin(&self) -> anyhow::Result<UsageGuard> {
         let _lock = self.lock()?;
-        ensure!(
-            !self.paused(),
-            "speech.cpp は手動停止中です。トレイか `mozu server start` で起動してください"
-        );
+        ensure!(!self.paused(), "{}", self.paused_message());
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -117,7 +138,10 @@ impl UsageSession {
                     completed = true;
                 }
                 Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => active = true,
-                Err(e) => return Err(e).context("speech.cpp の利用状態を読めません"),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("{} の利用状態を読めません", self.engine.name()));
+                }
             }
         }
         Ok(inspect(active, completed))
@@ -128,7 +152,7 @@ impl UsageSession {
         self.directory.join("paused").exists()
     }
 
-    /// 手動停止の印を付ける・外す。付いている間は、管理役が speech.cpp を止め、誰も起動しない。
+    /// 手動停止の印を付ける・外す。付いている間は、管理役がエンジンを止め、誰も起動しない。
     /// ファイルなので、別のセッション（Windows サービスなど）からの合図も届く。
     pub fn set_paused(&self, paused: bool) -> anyhow::Result<()> {
         let _lock = self.lock()?;
@@ -167,7 +191,9 @@ impl UsageSession {
             {
                 Ok(file) => return Ok(Some(HostLock { _file: file })),
                 Err(e) if e.raw_os_error() != Some(SHARING_VIOLATION) => {
-                    return Err(e).context("speech.cpp の管理役を始められません");
+                    return Err(e).with_context(|| {
+                        format!("{} の管理役を始められません", self.engine.name())
+                    });
                 }
                 Err(_) if Instant::now() >= deadline => return Ok(None),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -175,9 +201,19 @@ impl UsageSession {
         }
     }
 
-    /// 管理役が speech.cpp の起動をあきらめた理由。
+    /// 管理役がエンジンの起動をあきらめた理由。
     pub fn failure(&self) -> Option<String> {
         std::fs::read_to_string(self.directory.join("failed")).ok()
+    }
+
+    /// 使えないと分かっている理由（手動停止中か、起動に失敗した）。
+    /// なくてもよいエンジンの利用者が、応答を待たずにあきらめるときに使う。
+    pub fn unavailable(&self) -> Option<String> {
+        if self.paused() {
+            return Some(self.paused_message());
+        }
+        self.failure()
+            .map(|reason| format!("{} を起動できません: {reason}", self.engine.name()))
     }
 
     pub(crate) fn record_failure(&self, reason: &str) -> anyhow::Result<()> {
@@ -196,7 +232,7 @@ impl UsageSession {
         self.clear_failure();
         // どのアプリも mozu.exe と同じ場所に入っている
         let exe = std::env::current_exe()?.with_file_name("mozu.exe");
-        spawn_detached(&exe, "server run")
+        spawn_detached(&exe, self.engine.host_args())
             .with_context(|| format!("{} を起動できません", exe.display()))
     }
 
@@ -212,10 +248,7 @@ impl UsageSession {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            ensure!(
-                !self.paused(),
-                "speech.cpp は手動停止中です。トレイか `mozu server start` で起動してください"
-            );
+            ensure!(!self.paused(), "{}", self.paused_message());
             if healthy() {
                 return Ok(!stop.load(Ordering::Relaxed));
             }
@@ -226,14 +259,15 @@ impl UsageSession {
                 if next_launch > started
                     && let Some(reason) = self.failure()
                 {
-                    bail!("speech.cpp を起動できません: {reason}");
+                    bail!("{} を起動できません: {reason}", self.engine.name());
                 }
                 next_launch = Instant::now() + LAUNCH_INTERVAL;
                 self.launch()?;
             }
             ensure!(
                 started.elapsed() < self.ready_timeout,
-                "speech.cpp の起動を待ちきれません（初回はモデルの取得に時間がかかります）。`mozu doctor` で確かめてください"
+                "{} の起動を待ちきれません（初回はモデルの準備に時間がかかります）。`mozu doctor` で確かめてください",
+                self.engine.name()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -318,6 +352,7 @@ impl UsageSession {
                 .as_nanos()
         );
         Self::at(
+            Engine::Speech,
             std::env::temp_dir().join(&key),
             HSTRING::from(format!("Local\\{key}")),
             Duration::from_secs(1),
@@ -364,7 +399,11 @@ mod tests {
         session.set_paused(true).unwrap();
         assert!(session.paused());
         assert!(session.begin().is_err());
+        assert!(session.unavailable().is_some());
         session.set_paused(false).unwrap();
+        assert!(session.unavailable().is_none());
+        session.record_failure("理由").unwrap();
+        assert!(session.unavailable().unwrap().contains("理由"));
         session.remove_for_test();
     }
 }

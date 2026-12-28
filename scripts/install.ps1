@@ -195,16 +195,16 @@ function Stop-Resident([string]$exe) {
     }
 }
 
-# speech.cpp の管理役（mozu server run）は mozu.exe そのものなので、動いていると置き換えられない。
-# 終わらせると speech.cpp も止まる。動いていたかどうかを返す
-function Stop-SpeechHost([string]$exe) {
+# エンジンの管理役（mozu server run / mozu server run llm）は mozu.exe そのものなので、動いていると置き換えられない。
+# 終わらせるとエンジンも止まる。動いていたエンジンの名前を返す
+function Stop-EngineHost([string]$exe) {
     $hosts = @(Get-CimInstance Win32_Process -Filter "Name = 'mozu.exe'" |
-        Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '\bserver\s+run\s*$' })
+        Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '\bserver\s+run(\s+\w+)?\s*$' })
     foreach ($item in $hosts) {
         Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue
         try { Wait-Process -Id $item.ProcessId -Timeout 10 -ErrorAction Stop } catch { } # すでに終わっていてもよい
     }
-    return $hosts.Count -gt 0
+    return @($hosts | ForEach-Object { if ($_.CommandLine -match '\bserver\s+run\s+(\w+)\s*$') { $Matches[1] } else { 'speech' } })
 }
 
 # 配布ファイルを置き換える。起動中の exe は改名してから新しいファイルを置き、終了後に片付ける。
@@ -261,7 +261,7 @@ try {
     if ($Uninstall) {
         if (-not (Test-Path -LiteralPath (Join-Path $bin 'mozu.exe'))) { throw 'mozu の導入フォルダを確認できません' }
         Stop-Resident (Join-Path $bin 'mozu-tray.exe')
-        $null = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
+        $null = Stop-EngineHost (Join-Path $bin 'mozu.exe')
         $entry = Get-ItemProperty -LiteralPath $runKey -Name mozu-tray -ErrorAction SilentlyContinue
         if ($entry -and (Test-SameFilePath ([string]$entry.'mozu-tray') (Join-Path $bin 'mozu-tray.exe'))) {
             Remove-ItemProperty -LiteralPath $runKey -Name mozu-tray
@@ -297,7 +297,7 @@ try {
 
     $trayWasRunning = @(Get-ResidentProcess (Join-Path $bin 'mozu-tray.exe')).Count -gt 0
     Stop-Resident (Join-Path $bin 'mozu-tray.exe')
-    $speechWasRunning = Stop-SpeechHost (Join-Path $bin 'mozu.exe')
+    $runningEngines = @(Stop-EngineHost (Join-Path $bin 'mozu.exe'))
 
     New-Item -ItemType Directory -Force $bin | Out-Null
     Remove-StaleBackups
@@ -331,9 +331,9 @@ try {
     }
 
     $mozu = Join-Path $bin 'mozu.exe'
-    if ($speechWasRunning) {
-        Write-Host '== speech.cpp を起動し直します' -ForegroundColor Cyan
-        if (-not (Test-Command { & $mozu server start })) { Write-Warning 'speech.cpp を起動できません。mozu doctor で確かめてください' }
+    foreach ($engine in $runningEngines) {
+        Write-Host "== $engine を起動し直します" -ForegroundColor Cyan
+        if (-not (Test-Command { & $mozu server start $engine })) { Write-Warning "$engine を起動できません。mozu doctor で確かめてください" }
     }
 
     # speech.cpp が動いておらず、入ってもいなければ、入れるか尋ねる（更新時は尋ねない）

@@ -20,6 +20,8 @@ mod watch_edit;
 use std::sync::mpsc;
 
 use anyhow::Context;
+use mozu_config::Config;
+use mozu_server::{Engine, ManagedEngine};
 use mozu_speak::{SpeakOptions, Speaker};
 use speechcpp_client::Client;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -78,12 +80,15 @@ fn run() -> anyhow::Result<()> {
     sound::init(config.sounds);
 
     let client = Client::new(config.server.base_url()?, config.request_timeout());
-    let usage = config
-        .server
-        .managed
-        .then(|| mozu_server::UsageSession::new(client.base_url(), config.request_timeout()))
-        .transpose()?;
-    let always_on = config.server.idle_timeout_secs == 0;
+    let speech = ManagedEngine::from_config(Engine::Speech, &config)?;
+    let llm = ManagedEngine::from_config(Engine::Llm, &config)?;
+    let watch_targets: Vec<_> = [
+        Some(speech_target(&config, &client, speech.as_ref())),
+        llm_target(&config, llm.as_ref())?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let speaker = Speaker::new(
         client.clone(),
         mozu_speak::parse_readings(&mozu_config::readings_text()?)?,
@@ -96,34 +101,95 @@ fn run() -> anyhow::Result<()> {
     );
 
     let ui = ui::create_window()?;
-    let tray = tray::Tray::new(paths, config.server.managed)?;
+    let tray = tray::Tray::new(
+        paths,
+        watch_targets
+            .iter()
+            .filter(|target| target.session.is_some())
+            .map(|target| target.engine)
+            .collect(),
+        watch_targets
+            .iter()
+            .any(|target| target.engine == Engine::Llm),
+    )?;
 
     let (tx, rx) = mpsc::channel();
     let reader = reader::Reader::new(
         speaker,
         config.speech.output_device.clone(),
         ui,
-        usage.clone(),
+        speech.as_ref().map(|engine| engine.session().clone()),
     );
     let app = app::App::new(
         config.dictation,
-        client.clone(),
+        client,
         mozu_config::data_dir()?.join("dictation-last.wav"),
         tx.clone(),
         ui,
         reader,
     )
-    .with_usage(usage.clone());
-    let (control_tx, control_rx) = mpsc::channel();
-    server_watch::spawn(client, ui, usage, always_on, control_rx);
+    .with_engines(
+        speech.map(|engine| engine.session().clone()),
+        llm.map(|engine| engine.session().clone()),
+    );
+    let controls = watch_targets
+        .into_iter()
+        .map(|target| server_watch::spawn(target, ui))
+        .collect();
     spawn_quit_watch(ui)?;
     std::thread::spawn(move || app.run(rx));
 
     hotkey::install(tx)?;
     tracing::info!("Ctrl+Win: 音声入力 / Ctrl+Win+Alt: 選択中の文を読み上げ");
-    ui::run(ui, tray, logs, control_tx)?;
+    ui::run(ui, tray, logs, controls)?;
     tracing::info!("終了しました");
     Ok(())
+}
+
+fn speech_target(
+    config: &Config,
+    client: &Client,
+    managed: Option<&ManagedEngine>,
+) -> server_watch::Target {
+    let client = client.clone();
+    server_watch::Target {
+        engine: Engine::Speech,
+        address: client.base_url().to_owned(),
+        probe: Box::new(move || Ok(client.health()?)),
+        session: managed.map(|engine| engine.session().clone()),
+        always_on: config.server.idle_timeout_secs == 0,
+    }
+}
+
+/// LLM 校正を使わない設定なら `None`。
+fn llm_target(
+    config: &Config,
+    managed: Option<&ManagedEngine>,
+) -> anyhow::Result<Option<server_watch::Target>> {
+    let postprocess = &config.dictation.postprocess;
+    let Some(address) = postprocess
+        .socket_address()?
+        .filter(|_| postprocess.enabled)
+    else {
+        return Ok(None);
+    };
+    let probe: Box<dyn Fn() -> anyhow::Result<()> + Send> = match managed.cloned() {
+        Some(engine) => Box::new(move || {
+            anyhow::ensure!(engine.healthy(), "応答がありません");
+            Ok(())
+        }),
+        None => {
+            let address = address.clone();
+            Box::new(move || mozu_server::reachable(&address))
+        }
+    };
+    Ok(Some(server_watch::Target {
+        engine: Engine::Llm,
+        address,
+        probe,
+        session: managed.map(|engine| engine.session().clone()),
+        always_on: postprocess.server.idle_timeout_secs == 0,
+    }))
 }
 
 /// 終了の合図（名前付きイベント）を待つ。

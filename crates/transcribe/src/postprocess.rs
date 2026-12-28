@@ -93,6 +93,12 @@ impl Postprocessor {
         Self { options, agent }
     }
 
+    /// LLM を呼ばず、辞書置換だけを行う後処理器。LLM が使えないと分かっているときに使う。
+    pub fn without_llm(mut self) -> Self {
+        self.options.endpoint = None;
+        self
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.options.enabled
     }

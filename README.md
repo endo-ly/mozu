@@ -98,8 +98,8 @@ mozu doctor
 
 | メニュー | 説明 |
 | --- | --- |
-| 状態表示 | 現在の動作状態と `speech.cpp` の接続状態 |
-| speech.cpp を止める／起動する | `[server] managed = true` の場合のみ表示 |
+| 状態表示 | 現在の動作状態と `speech.cpp` の接続状態（LLM 校正が有効なら LLM サーバーの接続状態も表示） |
+| エンジンを止める／起動する | mozu が管理する `speech.cpp` と `llama-server` を停止・起動する（どちらかが `managed = true` の場合のみ表示） |
 | ログオン時に起動 | Windows ログオン時の自動起動を切り替え |
 | 設定ファイルを開く | `config.toml` をメモ帳で開く |
 | 読み方の辞書を開く | `readings.toml` をメモ帳で開く |
@@ -150,6 +150,17 @@ terms = [
 "ブイラム" = "VRAM"
 ```
 
+`llama-server` は mozu に起動させることもできます。`llama-server.exe` とモデル（`.gguf`）を用意し、`config.toml` に場所を指定します。`exe` は PATH にあれば省略できます。
+
+```toml
+[dictation.postprocess.server]
+managed = true
+exe = 'C:\llama.cpp\llama-server.exe'
+model_path = 'C:\models\model.gguf'
+```
+
+自動停止と手動停止は `speech.cpp` と同じです（[speech.cpp の管理モード](#speechcpp-の管理モード)）。
+
 ### 手直しからの自動学習（`auto_learn`）
 
 `[dictation.postprocess]` が有効かつ `auto_learn = true`（既定）のとき、`mozu-tray` は貼り付け直後の入力欄を Windows UI Automation で短時間見守り、ユーザーが手で直した誤認識の差分を `corrections.jsonl` に記録します。
@@ -174,7 +185,7 @@ terms = [
 | `mozu voices` | 利用可能な声の一覧を表示する |
 | `mozu devices` | 入力・出力オーディオデバイスの一覧を表示する |
 | `mozu health` | `speech.cpp` への接続を確認する |
-| `mozu server start \| stop \| restart` | `speech.cpp` を起動・停止・再起動する（`managed = true` のとき） |
+| `mozu server start \| stop \| restart` | `speech.cpp` と `llama-server` を起動・停止・再起動する（`managed = true` のもの。末尾に `speech` か `llm` を付けると片方だけ） |
 | `mozu doctor` | 動作環境と設定を診断する |
 | `mozu update` | 最新リリースに更新する（`--check` で確認のみ、`--force` で入れ直し） |
 | `mozu config` / `mozu config --path` | 設定ファイルを開く／パスを表示する |
@@ -195,7 +206,7 @@ mozu transcribe recording.m4a > transcript.txt
 `managed = true` の場合、`speech.cpp` は専用の管理プロセス（`mozu server run`）が保持するため、`mozu-tray` を終了してもサーバーは止まりません。
 
 - **アイドル自動停止**: 既定で 30 分（`idle_timeout_secs = 1800`）使われないと自動停止し、次の利用時に再開します。`0` を指定すると自動停止しません。
-- **手動停止**: VRAM を空けたいときはトレイメニューまたは `mozu server stop` で停止できます。手動停止中は自動起動せず、メニューの「speech.cpp を起動する」または `mozu server start` で再開します。
+- **手動停止**: VRAM を空けたいときはトレイメニューまたは `mozu server stop` で停止できます。手動停止中は自動起動せず、メニューの「エンジンを起動する」または `mozu server start` で再開します。
 
 ## 設定とデータ
 
@@ -210,10 +221,10 @@ mozu transcribe recording.m4a > transcript.txt
 | `corrections.jsonl` | 手直し差分の記録（1 行 1 JSON） |
 | `voices\` | 追加の声ファイル（`.wav` / `.voice.gguf`） |
 | `speech\` | `setup-speech.ps1` で導入した `speech.cpp` とモデル |
-| `logs\` | `mozu-tray`・管理プロセス・`speech.cpp` のログ |
+| `logs\` | `mozu-tray`・管理プロセス・`speech.cpp`・`llama-server` のログ |
 | `dictation-last.wav` | `keep_last_wav = true` のときだけ残る直前の録音 |
 
-- `config.toml` の変更は `mozu-tray` の再起動で反映されます（`[server]` 配下は `mozu server restart` も必要）。
+- `config.toml` の変更は `mozu-tray` の再起動で反映されます（`[server]` と `[dictation.postprocess.server]` は `mozu server restart` も必要）。
 - データの保存先は、環境変数 `MOZU_HOME`（絶対パス）で上書きできます。また、ソースからビルドした実行ファイルの隣に `data\` フォルダがある場合はそちらを優先します。現在のパスは `mozu config --path` で確認できます。
 
 ## ソースからのビルド

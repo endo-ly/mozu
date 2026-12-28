@@ -38,7 +38,7 @@ pub const DEFAULT_RECOGNITION_MODEL: &str = default_recognition_model!();
 /// 初回に書き出す設定ファイル。値は `Config::default()` と一致させる（テストで確認）。
 const CONFIG_TEMPLATE: &str = concat!(
     r#"# mozu の設定（mozu-tray と mozu コマンドで共有）。変更したら mozu-tray を起動し直す。
-# [server] を変えたときは `mozu server restart` も行う。
+# [server] と [dictation.postprocess.server] を変えたときは `mozu server restart` も行う。
 # 設定を開くには `mozu config`
 # 診断は `mozu doctor`
 
@@ -143,6 +143,23 @@ system_prompt = ""
 
 # 貼り付け直後の手直しを自動検出して corrections.jsonl / learned.toml へ学習するか（mozu-tray）
 auto_learn = true
+
+[dictation.postprocess.server]
+# true にすると、上の url の LLM サーバー（llama.cpp の llama-server）を mozu が起動・管理する。
+# すでに応答があれば起動しない（自分で動かしているサーバーや LM Studio を使うなら false のままでよい）
+managed = false
+
+# 未使用で自動停止するまでの秒数。1800 = 30 分。0 は自動停止しない（managed のときだけ）
+idle_timeout_secs = 1800
+
+# llama-server.exe の場所。空なら、このファイルと同じ場所の llama\bin\ → PATH の順に探す
+exe = ""
+
+# 使うモデル（.gguf）の絶対パス。managed のときは必須。例: 'C:\models\model.gguf'
+model_path = ""
+
+# llama-server に追加で渡す引数。例: ["--gpu-layers", "all"]
+args = []
 "#
 );
 
@@ -203,6 +220,18 @@ pub struct PostprocessConfig {
     pub min_chars: usize,
     pub system_prompt: String,
     pub auto_learn: bool,
+    pub server: LlmServerConfig,
+}
+
+/// 後処理の LLM サーバーを mozu が動かすときの設定。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmServerConfig {
+    pub managed: bool,
+    pub idle_timeout_secs: u64,
+    pub exe: String,
+    pub model_path: String,
+    pub args: Vec<String>,
 }
 
 impl Default for Config {
@@ -276,6 +305,19 @@ impl Default for PostprocessConfig {
             min_chars: 6,
             system_prompt: String::new(),
             auto_learn: true,
+            server: LlmServerConfig::default(),
+        }
+    }
+}
+
+impl Default for LlmServerConfig {
+    fn default() -> Self {
+        Self {
+            managed: false,
+            idle_timeout_secs: 1800,
+            exe: String::new(),
+            model_path: String::new(),
+            args: Vec::new(),
         }
     }
 }
@@ -431,6 +473,52 @@ impl PostprocessConfig {
     /// OpenAI 互換の `/v1/chat/completions` エンドポイント URL を返す。
     /// `url` が空なら `Ok(None)`（LLM を使わず辞書置換だけ行う）。
     pub fn chat_completions_url(&self) -> anyhow::Result<Option<String>> {
+        let Some(parsed) = self.parsed_url()? else {
+            return Ok(None);
+        };
+        let trimmed = parsed.as_str().trim_end_matches('/');
+        let endpoint = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_owned()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
+        Ok(Some(endpoint))
+    }
+
+    /// LLM サーバーを mozu が管理するときの接続先（`http://127.0.0.1:8013` の形）。管理しないなら `None`。
+    pub fn managed_base_url(&self) -> anyhow::Result<Option<String>> {
+        if !self.enabled || !self.server.managed {
+            return Ok(None);
+        }
+        let Some(parsed) = self.parsed_url()? else {
+            return Ok(None);
+        };
+        let host = parsed.host_str().unwrap_or_default();
+        ensure!(
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+            "dictation.postprocess.server.managed はループバックの接続先だけで使えます"
+        );
+        let port = parsed
+            .port()
+            .context("dictation.postprocess.server.managed の接続先にはポートを指定してください")?;
+        Ok(Some(format!("http://{host}:{port}")))
+    }
+
+    /// 接続先の `ホスト:ポート`。応答の有無だけを確かめるときに使う。
+    pub fn socket_address(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.parsed_url()?.map(|url| {
+            format!(
+                "{}:{}",
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or(80)
+            )
+        }))
+    }
+
+    /// `url` を検証して返す。空なら `None`。
+    fn parsed_url(&self) -> anyhow::Result<Option<url::Url>> {
         let value = self.url.trim();
         if value.is_empty() {
             return Ok(None);
@@ -449,15 +537,7 @@ impl PostprocessConfig {
             "dictation.postprocess.url に認証情報・クエリ・フラグメントは指定できません"
         );
         ensure!(parsed.port() != Some(0), "ポート 0 は使えません");
-        let trimmed = value.trim_end_matches('/');
-        let endpoint = if trimmed.ends_with("/chat/completions") {
-            trimmed.to_owned()
-        } else if trimmed.ends_with("/v1") {
-            format!("{trimmed}/chat/completions")
-        } else {
-            format!("{trimmed}/v1/chat/completions")
-        };
-        Ok(Some(endpoint))
+        Ok(Some(parsed))
     }
 }
 
@@ -516,6 +596,7 @@ impl Config {
             );
         }
         self.dictation.postprocess.chat_completions_url()?;
+        self.validate_llm_server()?;
         ensure!(
             (100..=60000).contains(&self.dictation.postprocess.timeout_ms),
             "dictation.postprocess.timeout_ms は 100〜60000 にしてください"
@@ -528,6 +609,35 @@ impl Config {
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace()),
             "dictation.postprocess.api_key_env は環境変数名にしてください"
+        );
+        Ok(())
+    }
+}
+
+impl Config {
+    fn validate_llm_server(&self) -> anyhow::Result<()> {
+        let postprocess = &self.dictation.postprocess;
+        if postprocess.managed_base_url()?.is_none() {
+            return Ok(());
+        }
+        let server = &postprocess.server;
+        ensure!(
+            Path::new(&server.model_path).is_absolute(),
+            "dictation.postprocess.server.managed では model_path にモデル（.gguf）の絶対パスを指定してください"
+        );
+        // mozu が決める引数を変えられると、管理役から見えなくなる
+        ensure!(
+            !server.args.iter().any(|arg| {
+                let name = arg.split('=').next().unwrap_or(arg);
+                matches!(name, "--host" | "--port" | "-m" | "--model")
+            }),
+            "dictation.postprocess.server.args に --host・--port・--model は指定できません"
+        );
+        let speech = url::Url::parse(self.server.url.trim())?;
+        ensure!(
+            postprocess.parsed_url()?.and_then(|url| url.port()) != speech.port_or_known_default()
+                || !matches!(speech.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+            "dictation.postprocess.url と server.url には別のポートを指定してください"
         );
         Ok(())
     }
@@ -678,5 +788,42 @@ mod tests {
         assert_eq!(cfg.chat_completions_url().unwrap(), None);
         cfg.url = "https://example.com".into();
         assert!(cfg.chat_completions_url().is_err());
+    }
+
+    #[test]
+    fn managed_llm_server_needs_model_and_own_loopback_port() {
+        let managed = |extra: &str| -> anyhow::Result<Config> {
+            let config: Config =
+                toml::from_str(&format!("[dictation.postprocess]\nenabled = true\n{extra}"))?;
+            config.validate()?;
+            Ok(config)
+        };
+        let server = "[dictation.postprocess.server]\nmanaged = true\n";
+        let model = "model_path = 'C:\\a.gguf'\n";
+        let config = managed(&format!(
+            "url = 'http://127.0.0.1:8013/v1'\n{server}{model}"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.dictation.postprocess.managed_base_url().unwrap(),
+            Some("http://127.0.0.1:8013".into())
+        );
+        assert!(managed(server).is_err());
+        assert!(managed(&format!("{server}model_path = 'a.gguf'\n")).is_err());
+        assert!(managed(&format!("{server}{model}args = ['--port=1']")).is_err());
+        for url in [
+            "http://192.168.0.5:8013",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8012",
+        ] {
+            assert!(
+                managed(&format!("url = '{url}'\n{server}{model}")).is_err(),
+                "{url}"
+            );
+        }
+        // 後処理が無効なら、LLM サーバーも動かさない
+        let mut off = config;
+        off.dictation.postprocess.enabled = false;
+        assert_eq!(off.dictation.postprocess.managed_base_url().unwrap(), None);
     }
 }

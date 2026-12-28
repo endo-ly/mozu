@@ -3,6 +3,7 @@
 use std::process::{Command, Stdio};
 
 use mozu_config::Config;
+use mozu_server::{Engine, ManagedEngine, speech};
 use speechcpp_client::Client;
 
 enum Level {
@@ -86,6 +87,7 @@ pub fn run() -> bool {
     if server_up {
         checks.extend(check_models(&config, &client));
     }
+    checks.push(check_llm(&config));
     checks.push(check_device(
         "マイク",
         mozu_audio::list_inputs(),
@@ -129,7 +131,7 @@ fn print(checks: &[Check]) -> bool {
 }
 
 fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check> {
-    let exe = mozu_server::find_exe(&config.server.exe);
+    let exe = speech::find_exe(&config.server.exe);
     let mut checks = Vec::new();
 
     if server_up {
@@ -161,7 +163,7 @@ fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check>
     if config.server.managed || !server_up {
         checks.push(match &exe {
             Some(path) => {
-                let version = mozu_server::version(path).unwrap_or_else(|e| format!("({e:#})"));
+                let version = speech::version(path).unwrap_or_else(|e| format!("({e:#})"));
                 Check::ok("speech.exe", format!("{} — {version}", path.display()))
             }
             None => Check::warn(
@@ -177,7 +179,7 @@ fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check>
         ));
     }
     if config.server.managed && !server_up {
-        match mozu_server::Spec::new(&config.server, client.base_url()) {
+        match speech::spec(&config.server, client.base_url()) {
             Ok(spec) => checks.push(Check::ok("起動のしかた", spec.command_line())),
             Err(e) => checks.push(Check::fail(
                 "起動のしかた",
@@ -187,6 +189,59 @@ fn check_server(config: &Config, client: &Client, server_up: bool) -> Vec<Check>
         }
     }
     checks
+}
+
+/// 音声入力の後処理の LLM が使えるか。
+fn check_llm(config: &Config) -> Check {
+    const LABEL: &str = "LLM 校正";
+    const SETTING: &str =
+        "`mozu config` で [dictation.postprocess.server] の設定を確かめてください";
+    let postprocess = &config.dictation.postprocess;
+    let address = match postprocess.socket_address() {
+        Ok(Some(address)) if postprocess.enabled => address,
+        Ok(_) => return Check::ok(LABEL, "使わない設定です"),
+        Err(e) => return Check::fail(LABEL, format!("{e:#}"), SETTING),
+    };
+    let engine = match ManagedEngine::from_config(Engine::Llm, config) {
+        Ok(Some(engine)) => engine,
+        Ok(None) => {
+            return match mozu_server::reachable(&address) {
+                Ok(()) => Check::ok(LABEL, format!("外部サーバーに接続できます ({address})")),
+                Err(_) => Check::fail(
+                    LABEL,
+                    format!("LLM サーバーにつながりません ({address})"),
+                    "設定の [dictation.postprocess.server] managed を true にして mozu に任せるか、自分で LLM サーバーを起動してください",
+                ),
+            };
+        }
+        Err(e) => return Check::fail(LABEL, format!("{e:#}"), SETTING),
+    };
+    let session = engine.session();
+    if engine.healthy() {
+        return Check::ok(LABEL, format!("応答あり ({})", engine.base_url()));
+    }
+    if session.paused() {
+        return Check::warn(
+            LABEL,
+            "手動で止めています",
+            "`mozu server start` で起動できます",
+        );
+    }
+    let spec = match engine.spec(config) {
+        Ok(spec) => spec,
+        Err(e) => return Check::fail(LABEL, format!("{e:#}"), SETTING),
+    };
+    match session.failure() {
+        Some(reason) => Check::fail(
+            LABEL,
+            reason,
+            "logs\\llm.log と logs\\server.log を確かめ、`mozu server start llm` で起動し直してください",
+        ),
+        None => Check::ok(
+            LABEL,
+            format!("待機中（使うと起動します）: {}", spec.command_line()),
+        ),
+    }
 }
 
 /// 合成・認識のモデルがあるか、設定の声が使えるか。

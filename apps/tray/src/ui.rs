@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use mozu_server::Engine;
 use tray_icon::menu::MenuEvent;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,9 +40,27 @@ const WM_APP_NOTIFY: u32 = WM_APP + 4;
 const NOTIFY_ICON_ID: u32 = 1;
 
 /// 通知のタイトルと本文（クリックでログのフォルダを開く）。
-const NOTIFY_TITLE: &str = "speech.cpp を起動できません";
-const NOTIFY_TEXT: &str =
-    "mozu のログを確かめてください。この通知をクリックするとログのフォルダを開きます。";
+fn notification(engine: Engine) -> (&'static str, &'static str) {
+    match engine {
+        Engine::Speech => (
+            "speech.cpp を起動できません",
+            "mozu のログを確かめてください。この通知をクリックするとログのフォルダを開きます。",
+        ),
+        Engine::Llm => (
+            "llama-server を起動できません",
+            "音声入力は LLM 校正なしで使えます。この通知をクリックするとログのフォルダを開きます。",
+        ),
+    }
+}
+
+/// メッセージで送ったエンジンの番号を戻す。
+fn engine_from(value: usize) -> Engine {
+    if value == Engine::Llm as usize {
+        Engine::Llm
+    } else {
+        Engine::Speech
+    }
+}
 
 /// 取りこぼしたキーの解放を補う間隔。
 const TIMER_RESYNC: usize = 1;
@@ -62,29 +81,29 @@ pub struct UiHandle(isize);
 
 impl UiHandle {
     pub fn activity(self, activity: Activity) {
-        self.post(WM_APP_ACTIVITY, activity as usize);
+        self.post(WM_APP_ACTIVITY, activity as usize, 0);
     }
 
     pub fn speaking(self, speaking: bool) {
-        self.post(WM_APP_SPEAKING, speaking as usize);
+        self.post(WM_APP_SPEAKING, speaking as usize, 0);
     }
 
-    pub fn server(self, state: ServerState) {
-        self.post(WM_APP_SERVER, state as usize);
+    pub fn server(self, engine: Engine, state: ServerState) {
+        self.post(WM_APP_SERVER, state as usize, engine as isize);
     }
 
-    /// 通知（バルーン）を出す。中身は固定（`NOTIFY_TITLE`・`NOTIFY_TEXT`）。
-    pub fn notify(self) {
-        self.post(WM_APP_NOTIFY, 0);
+    /// エンジンを起動できないという通知（バルーン）を出す。中身は `notification`。
+    pub fn notify(self, engine: Engine) {
+        self.post(WM_APP_NOTIFY, engine as usize, 0);
     }
 
     /// アプリを終える（トレイのアイコンを片付けてから終わる）。
     pub fn close(self) {
-        self.post(WM_CLOSE, 0);
+        self.post(WM_CLOSE, 0, 0);
     }
 
-    fn post(self, msg: u32, wparam: usize) {
-        let _ = unsafe { PostMessageW(Some(self.hwnd()), msg, WPARAM(wparam), LPARAM(0)) };
+    fn post(self, msg: u32, wparam: usize, lparam: isize) {
+        let _ = unsafe { PostMessageW(Some(self.hwnd()), msg, WPARAM(wparam), LPARAM(lparam)) };
     }
 
     fn hwnd(self) -> HWND {
@@ -143,12 +162,12 @@ pub fn create_window() -> anyhow::Result<UiHandle> {
 }
 
 /// メッセージループを回す。終了の合図（`UiHandle::close` かメニューの「終了」）で戻る。
-/// `server_ctl` は、メニューからの speech.cpp の停止・起動の合図の送り先。
+/// `server_ctl` は、メニューからの停止・起動の合図の送り先（エンジンごと）。
 pub fn run(
     ui: UiHandle,
     tray: Tray,
     logs: PathBuf,
-    server_ctl: mpsc::Sender<Control>,
+    server_ctl: Vec<mpsc::Sender<Control>>,
 ) -> anyhow::Result<()> {
     LOGS.with(|l| *l.borrow_mut() = Some(logs));
     TRAY.set(Some(tray));
@@ -183,10 +202,10 @@ pub fn run(
                     }
                     Some(Action::Open(path)) => tray::open(&path),
                     Some(Action::StopServer) => {
-                        let _ = server_ctl.send(Control::Stop);
+                        send_all(&server_ctl, Control::Stop);
                     }
                     Some(Action::StartServer) => {
-                        let _ = server_ctl.send(Control::Start);
+                        send_all(&server_ctl, Control::Start);
                     }
                     Some(Action::Quit) => ui.close(),
                     None => {}
@@ -197,6 +216,13 @@ pub fn run(
     // ここでアイコンを消す（消さずに終わると、トレイに残骸が残る）
     drop(TRAY.take());
     Ok(())
+}
+
+/// 止める・起動するは、管理しているエンジンすべてに伝える（管理していないものは無視する）。
+fn send_all(senders: &[mpsc::Sender<Control>], control: Control) {
+    for sender in senders {
+        let _ = sender.send(control);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -210,19 +236,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_tray(|t| t.set_activity(activity));
         }
         WM_APP_SERVER => with_tray(|t| {
-            t.set_server(match wparam.0 {
+            let state = match wparam.0 {
                 1 => ServerState::Up,
                 2 => ServerState::Down,
                 3 => ServerState::Stopped,
                 4 => ServerState::Sleeping,
                 _ => ServerState::Checking,
-            });
+            };
+            t.set_server(engine_from(lparam.0 as usize), state);
         }),
         WM_APP_SPEAKING => with_tray(|t| t.set_speaking(wparam.0 != 0)),
         // 通知を出す合図（lparam == 0）と、システムからのバルーンの出来事（lparam == NIN_*）が来る
         WM_APP_NOTIFY => {
             if lparam.0 == 0 {
-                show_balloon(hwnd);
+                show_balloon(hwnd, engine_from(wparam.0));
             } else if lparam.0 == NIN_BALLOONUSERCLICK as isize {
                 LOGS.with(|l| {
                     if let Some(dir) = l.borrow().as_ref() {
@@ -269,15 +296,16 @@ fn utf16<const N: usize>(text: &str) -> [u16; N] {
     buf
 }
 
-/// 通知（バルーン）を出す。内容は固定。Windows 10 以降はトースト通知になる。
-fn show_balloon(hwnd: HWND) {
+/// 通知（バルーン）を出す。Windows 10 以降はトースト通知になる。
+fn show_balloon(hwnd: HWND, engine: Engine) {
+    let (title, text) = notification(engine);
     let data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: NOTIFY_ICON_ID,
         uFlags: NIF_INFO,
-        szInfo: utf16::<256>(NOTIFY_TEXT),
-        szInfoTitle: utf16::<64>(NOTIFY_TITLE),
+        szInfo: utf16::<256>(text),
+        szInfoTitle: utf16::<64>(title),
         dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
         ..Default::default()
     };

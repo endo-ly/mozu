@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use mozu_server::Engine;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -21,7 +22,7 @@ pub enum Activity {
     Busy = 2,
 }
 
-/// speech.cpp との接続の状態。値は `Activity` と同じく、メッセージで送るときに使う。
+/// エンジンとの接続の状態。値は `Activity` と同じく、メッセージで送るときに使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {
     /// まだ確かめていない。
@@ -30,7 +31,7 @@ pub enum ServerState {
     Up = 1,
     /// つながらない。
     Down = 2,
-    /// managed の speech.cpp を、手動で止めている。
+    /// managed のエンジンを、手動で止めている。
     Stopped = 3,
     /// 未使用のため停止。次の利用で再開する。
     Sleeping = 4,
@@ -40,13 +41,14 @@ pub enum ServerState {
 ///
 /// ShellExecute などはメッセージを処理することがあるので、トレイを借りたまま実行せず、
 /// 呼び出し側（`ui`）で借用を終えてから行う。
+#[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     /// チェックが切り替わった後の状態。
     SetAutostart(bool),
     Open(PathBuf),
-    /// managed の speech.cpp を止める。
+    /// managed のエンジンをすべて止める。
     StopServer,
-    /// 手動で止めた speech.cpp を起動する。
+    /// 止まっている managed のエンジンをすべて起動する。
     StartServer,
     Quit,
 }
@@ -62,7 +64,9 @@ pub struct Paths {
 pub struct Tray {
     icon: TrayIcon,
     status: MenuItem,
-    /// managed のときだけある。「speech.cpp を止める／起動する」
+    /// LLM 校正を使う設定のときだけある。
+    llm_status: Option<MenuItem>,
+    /// managed のエンジンがあるときだけある。「エンジンを止める／起動する」
     server_toggle: Option<MenuItem>,
     autostart: CheckMenuItem,
     open_config: MenuItem,
@@ -73,13 +77,47 @@ pub struct Tray {
     paths: Paths,
     activity: Activity,
     speaking: bool,
-    server: ServerState,
+    speech: ServerState,
+    llm: ServerState,
+    managed: Vec<Engine>,
+}
+
+/// 「エンジンを止める／起動する」で行う操作。1 つでも動いていれば、すべて止めて VRAM を空ける。
+/// まだ状態が分からない間は `None`。
+fn toggle_action(states: impl IntoIterator<Item = ServerState>) -> Option<Action> {
+    let states: Vec<_> = states
+        .into_iter()
+        .filter(|state| *state != ServerState::Checking)
+        .collect();
+    if states.is_empty() {
+        None
+    } else if states
+        .iter()
+        .all(|state| matches!(state, ServerState::Stopped | ServerState::Sleeping))
+    {
+        Some(Action::StartServer)
+    } else {
+        Some(Action::StopServer)
+    }
+}
+
+fn describe(engine: &str, state: ServerState) -> String {
+    match state {
+        ServerState::Checking => format!("{engine}: 確認中"),
+        ServerState::Up => format!("{engine}: 接続中"),
+        ServerState::Down => format!("{engine}: つながらない"),
+        ServerState::Stopped => format!("{engine}: 停止中"),
+        ServerState::Sleeping => format!("{engine}: 待機中・使用時に起動"),
+    }
 }
 
 impl Tray {
-    pub fn new(paths: Paths, managed: bool) -> anyhow::Result<Self> {
+    /// `managed` は mozu が管理するエンジン。`uses_llm` は LLM 校正を使う設定か。
+    pub fn new(paths: Paths, managed: Vec<Engine>, uses_llm: bool) -> anyhow::Result<Self> {
         let status = MenuItem::new("", false, None);
-        let server_toggle = managed.then(|| MenuItem::new("speech.cpp を止める", false, None));
+        let llm_status = uses_llm.then(|| MenuItem::new("", false, None));
+        let server_toggle =
+            (!managed.is_empty()).then(|| MenuItem::new("エンジンを止める", false, None));
         let autostart = CheckMenuItem::new("ログオン時に起動", true, autostart::is_enabled(), None);
         let open_config = MenuItem::new("設定ファイルを開く", true, None);
         let open_readings = MenuItem::new("読み方の辞書を開く", true, None);
@@ -89,7 +127,11 @@ impl Tray {
         let menu = Menu::new();
         let top = PredefinedMenuItem::separator();
         let bottom = PredefinedMenuItem::separator();
-        let mut items: Vec<&dyn IsMenuItem> = vec![&status, &top];
+        let mut items: Vec<&dyn IsMenuItem> = vec![&status];
+        if let Some(item) = &llm_status {
+            items.push(item);
+        }
+        items.push(&top);
         if let Some(item) = &server_toggle {
             items.push(item);
         }
@@ -111,6 +153,7 @@ impl Tray {
         let tray = Self {
             icon,
             status,
+            llm_status,
             server_toggle,
             autostart,
             open_config,
@@ -121,7 +164,9 @@ impl Tray {
             paths,
             activity: Activity::Idle,
             speaking: false,
-            server: ServerState::Checking,
+            speech: ServerState::Checking,
+            llm: ServerState::Checking,
+            managed,
         };
         tray.refresh();
         Ok(tray)
@@ -141,23 +186,32 @@ impl Tray {
         }
     }
 
-    pub fn set_server(&mut self, state: ServerState) {
-        if self.server != state {
-            self.server = state;
-            match (&self.server_toggle, state) {
-                (Some(item), ServerState::Checking) => item.set_enabled(false),
-                (Some(item), ServerState::Stopped | ServerState::Sleeping) => {
-                    item.set_text("speech.cpp を起動する");
-                    item.set_enabled(true);
-                }
-                (Some(item), _) => {
-                    item.set_text("speech.cpp を止める");
-                    item.set_enabled(true);
-                }
-                (None, _) => {}
-            }
-            self.refresh();
+    pub fn set_server(&mut self, engine: Engine, state: ServerState) {
+        let current = match engine {
+            Engine::Speech => &mut self.speech,
+            Engine::Llm => &mut self.llm,
+        };
+        if *current == state {
+            return;
         }
+        *current = state;
+        if let Some(item) = &self.server_toggle {
+            let action = self.toggle_action();
+            item.set_enabled(action.is_some());
+            item.set_text(if action == Some(Action::StartServer) {
+                "エンジンを起動する"
+            } else {
+                "エンジンを止める"
+            });
+        }
+        self.refresh();
+    }
+
+    fn toggle_action(&self) -> Option<Action> {
+        toggle_action(self.managed.iter().map(|engine| match engine {
+            Engine::Speech => self.speech,
+            Engine::Llm => self.llm,
+        }))
     }
 
     pub fn action_for(&self, event: &MenuEvent) -> Option<Action> {
@@ -178,14 +232,7 @@ impl Tray {
             .as_ref()
             .is_some_and(|item| id == item.id())
         {
-            // 止まっているときは「起動する」、それ以外は「止める」
-            Some(
-                if matches!(self.server, ServerState::Stopped | ServerState::Sleeping) {
-                    Action::StartServer
-                } else {
-                    Action::StopServer
-                },
-            )
+            self.toggle_action()
         } else if id == self.quit.id() {
             Some(Action::Quit)
         } else {
@@ -205,17 +252,18 @@ impl Tray {
             Activity::Recording => "録音中",
             Activity::Busy => "認識中",
         };
-        let server = match self.server {
-            ServerState::Checking => "speech.cpp を確認中",
-            ServerState::Up => "speech.cpp 接続中",
-            ServerState::Down => "speech.cpp につながらない",
-            ServerState::Stopped => "speech.cpp を止めています",
-            ServerState::Sleeping => "speech.cpp は待機中（使用時に起動）",
-        };
-        let text = format!("{activity}（{server}）");
+        let text = format!("{activity}（{}）", describe("speech.cpp", self.speech));
         self.status.set_text(&text);
-        let _ = self.icon.set_tooltip(Some(format!("mozu — {text}")));
-        let reachable = match self.server {
+        let mut tooltip = format!("mozu — {text}");
+        if let Some(item) = &self.llm_status {
+            let llm = describe("LLM 校正", self.llm);
+            item.set_text(&llm);
+            tooltip.push('\n');
+            tooltip.push_str(&llm);
+        }
+        let _ = self.icon.set_tooltip(Some(tooltip));
+        // LLM 校正はなくても音声入力はできるので、アイコンの色は speech.cpp だけで決める
+        let reachable = match self.speech {
             ServerState::Up => Some(true),
             ServerState::Checking => None,
             ServerState::Down | ServerState::Stopped | ServerState::Sleeping => Some(false),
@@ -346,4 +394,22 @@ fn icon(activity: Activity, speaking: bool, server: Option<bool>) -> anyhow::Res
         }
     }
     Ok(Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_stops_while_anything_is_running() {
+        use ServerState::{Checking, Down, Sleeping, Stopped, Up};
+        assert_eq!(toggle_action([Checking, Checking]), None);
+        assert_eq!(toggle_action([Up]), Some(Action::StopServer));
+        assert_eq!(toggle_action([Sleeping, Up]), Some(Action::StopServer));
+        assert_eq!(toggle_action([Stopped, Down]), Some(Action::StopServer));
+        assert_eq!(
+            toggle_action([Stopped, Sleeping]),
+            Some(Action::StartServer)
+        );
+    }
 }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use mozu_audio::{Recorder, Recording};
 use mozu_config::DictationConfig;
+use mozu_server::{UsageGuard, UsageSession};
 use mozu_transcribe::{PostprocessOptions, Postprocessor, Vocabulary};
 use speechcpp_client::{Client, TranscribeOptions};
 
@@ -34,11 +35,17 @@ pub enum Event {
     Done,
 }
 
+/// 録音から貼り付けまでの間の、エンジンの利用中の印。
+struct Usage {
+    _speech: Option<UsageGuard>,
+    llm: Option<UsageGuard>,
+}
+
 enum State {
     Idle,
     Recording {
-        usage: Option<mozu_server::UsageGuard>,
-        recorder: Recorder,
+        usage: Usage,
+        recorder: Box<Recorder>,
         started: Instant,
         target: Target,
         cue_played: bool,
@@ -65,7 +72,8 @@ pub struct App {
     events: Sender<Event>,
     ui: UiHandle,
     reader: Reader,
-    usage: Option<mozu_server::UsageSession>,
+    speech: Option<UsageSession>,
+    llm: Option<UsageSession>,
 }
 
 impl App {
@@ -109,12 +117,15 @@ impl App {
             events,
             ui,
             reader,
-            usage: None,
+            speech: None,
+            llm: None,
         }
     }
 
-    pub fn with_usage(mut self, usage: Option<mozu_server::UsageSession>) -> Self {
-        self.usage = usage;
+    /// mozu が管理するエンジンの利用の窓口（管理しないものは `None`）。
+    pub fn with_engines(mut self, speech: Option<UsageSession>, llm: Option<UsageSession>) -> Self {
+        self.speech = speech;
+        self.llm = llm;
         self
     }
 
@@ -135,9 +146,15 @@ impl App {
                     match events.recv_timeout(due.saturating_duration_since(Instant::now())) {
                         Ok(event) => event,
                         Err(RecvTimeoutError::Timeout) => {
-                            if let State::Recording { cue_played, .. } = &mut state {
+                            if let State::Recording {
+                                cue_played, usage, ..
+                            } = &mut state
+                            {
                                 sound::play(Cue::Start);
                                 *cue_played = true;
+                                // 話している間に準備が終わるよう、LLM をここで起こす。録音の開始を
+                                // 遅らせず、読み上げの合図（Ctrl+Win+Alt）では起こさない
+                                usage.llm = self.llm.as_ref().and_then(wake_llm);
                             }
                             continue;
                         }
@@ -161,8 +178,8 @@ impl App {
     fn step(&mut self, state: State, event: Event) -> State {
         match (state, event) {
             (State::Idle, Event::HotkeyPressed) => {
-                let usage = match self.usage.as_ref().map(|usage| usage.begin()).transpose() {
-                    Ok(usage) => usage,
+                let speech = match self.speech.as_ref().map(UsageSession::begin).transpose() {
+                    Ok(speech) => speech,
                     Err(e) => {
                         sound::play(Cue::Error);
                         tracing::error!("{e:#}");
@@ -174,8 +191,11 @@ impl App {
                     Ok(recorder) => {
                         tracing::info!("録音開始");
                         State::Recording {
-                            usage,
-                            recorder,
+                            usage: Usage {
+                                _speech: speech,
+                                llm: None,
+                            },
+                            recorder: Box::new(recorder),
                             started: Instant::now(),
                             target,
                             cue_played: false,
@@ -241,13 +261,9 @@ impl App {
     }
 
     /// 認識と貼り付けは別スレッドで行い、終わったら `Event::Done` を送る。
-    fn spawn_transcription(
-        &self,
-        recording: Recording,
-        target: Target,
-        usage_guard: Option<mozu_server::UsageGuard>,
-    ) {
-        let usage = self.usage.clone();
+    fn spawn_transcription(&self, recording: Recording, target: Target, usage_guard: Usage) {
+        let speech = self.speech.clone();
+        let llm = self.llm.clone();
         let client = self.client.clone();
         let postprocessor = self.postprocessor.clone();
         let auto_learn = self.config.postprocess.enabled && self.config.postprocess.auto_learn;
@@ -258,8 +274,8 @@ impl App {
         std::thread::spawn(move || {
             let _usage_guard = usage_guard;
             let result = (|| -> anyhow::Result<()> {
-                if let Some(usage) = usage {
-                    usage.wait_ready(&std::sync::atomic::AtomicBool::new(false), || {
+                if let Some(speech) = speech {
+                    speech.wait_ready(&std::sync::atomic::AtomicBool::new(false), || {
                         client.health().is_ok()
                     })?;
                 }
@@ -286,6 +302,13 @@ impl App {
 
                 let final_text = if postprocessor.is_enabled() {
                     let vocab = load_merged_vocabulary();
+                    let postprocessor = match llm.as_ref().and_then(UsageSession::unavailable) {
+                        Some(reason) => {
+                            tracing::warn!("LLM 校正なしで続けます: {reason}");
+                            postprocessor.without_llm()
+                        }
+                        None => postprocessor,
+                    };
                     let res = postprocessor.process(text, &vocab);
                     if res.llm_used || res.replaced {
                         tracing::info!(
@@ -315,6 +338,21 @@ impl App {
             let _ = events.send(Event::Done);
         });
     }
+}
+
+/// LLM サーバーを使う準備を始める。校正はなくても音声入力はできるので、失敗しても止めない。
+/// 起動に失敗しているときは、発話のたびに試し直さない（`mozu server start` かトレイから起動し直す）。
+fn wake_llm(llm: &UsageSession) -> Option<UsageGuard> {
+    if llm.unavailable().is_some() {
+        return None;
+    }
+    let started = llm.begin().and_then(|guard| {
+        llm.launch()?;
+        Ok(guard)
+    });
+    started
+        .inspect_err(|e| tracing::warn!("LLM 校正の準備に失敗しました: {e:#}"))
+        .ok()
 }
 
 fn load_merged_vocabulary() -> Vocabulary {
